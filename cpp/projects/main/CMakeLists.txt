@@ -4,17 +4,14 @@ project(Main VERSION 1.0.0 LANGUAGES CXX C)
 # ============================================================================
 # Platform Detection
 # ============================================================================
+set(IS_WINDOWS FALSE)
+set(IS_MACOS FALSE)
+set(IS_LINUX FALSE)
 if(CMAKE_SYSTEM_NAME STREQUAL "Windows")
     set(IS_WINDOWS TRUE)
-    set(IS_MACOS FALSE)
-    set(IS_LINUX FALSE)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    set(IS_WINDOWS FALSE)
     set(IS_MACOS TRUE)
-    set(IS_LINUX FALSE)
 else()
-    set(IS_WINDOWS FALSE)
-    set(IS_MACOS FALSE)
     set(IS_LINUX TRUE)
 endif()
 
@@ -114,7 +111,15 @@ endif()
 # Global Compile Options
 # ============================================================================
 
-add_compile_options(-fcolor-diagnostics -fansi-escape-codes -Wno-overriding-option)
+# 排除 CUDA: nvcc 的 -forward-unknown-to-host-compiler 会把这些 clang 专属 flag 转给 gcc 宿主
+# (genex 必须整体加引号, 否则里面的 ; 会先被当成 add_compile_options 的参数分隔符)
+set(CLANG_ONLY_FLAGS -fcolor-diagnostics -fansi-escape-codes -Wno-overriding-option)
+add_compile_options("$<$<NOT:$<COMPILE_LANGUAGE:CUDA>>:${CLANG_ONLY_FLAGS}>")
+
+# 链接加速: lld (LLVM 自带, 并行) — 增量迭代每轮都要重链, 默认 GNU ld 是常数项瓶颈
+if(IS_LINUX)
+    set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fuse-ld=lld")
+endif()
 
 # Platform-specific defines
 if(IS_WINDOWS)
@@ -142,6 +147,9 @@ include_directories(
     ../../package/microtex/src
     ../../package/tracy/public/tracy
 )
+
+# Boost 头在 C++23 下会触发 -Wdeprecated-declarations 等, 用 SYSTEM 抑制第三方头警告.
+include_directories(SYSTEM ../../package/boost)
 
 # ============================================================================
 # Vendored Arrow C++ Flight + Parquet (基本面数据 sync: api/bigquant + api/tushare)
@@ -171,77 +179,104 @@ include_directories(SYSTEM ${ARROW_INCLUDE})
 # ============================================================================
 
 set(SOURCES
-    ../../src/shared/Config.cpp
+    # shared
+    ../../src/shared/Analysis.cpp
     ../../src/shared/Asset.cpp
     ../../src/shared/AssetAxis.cpp
-    ../../src/shared/EncodeDayRecord.cpp
     ../../src/shared/AssetInfo.cpp
-    ../../src/shared/OrderFlow.cpp
-    ../../src/shared/Feature.cpp
+    ../../src/shared/Config.cpp
+    ../../src/shared/Correlation.cpp
     ../../src/shared/Dist.cpp
-    ../../src/shared/TimeSeries.cpp
+    ../../src/shared/EncodeDayRecord.cpp
+    ../../src/shared/Feature.cpp
+    ../../src/shared/FeaturePreview.cpp
+    ../../src/shared/OrderFlow.cpp
     ../../src/shared/Transform.cpp
-    ../../src/shared/TaskState.cpp
-    ../../src/misc/logging.cpp
+    # misc
     ../../src/misc/archive.cpp
-    ../../src/misc/file_check.cpp
     ../../src/misc/date.cpp
+    ../../src/misc/file_check.cpp
+    ../../src/misc/format.cpp
     ../../src/misc/fs.cpp
+    ../../src/misc/logging.cpp
     ../../src/misc/parquet.cpp
     ../../src/misc/schedule.cpp
     ../../src/misc/system_metrics.cpp
+    # api
     ../../src/api/bigquant/dai.cpp
-    ../../src/api/bigquant/spec.cpp
     ../../src/api/bigquant/pipeline.cpp
+    ../../src/api/bigquant/spec.cpp
     ../../src/api/tushare/http.cpp
-    ../../src/api/tushare/spec.cpp
     ../../src/api/tushare/parse.cpp
     ../../src/api/tushare/pipeline.cpp
-    ../../package/yyjson/yyjson.c
-    ../../src/codec/json_config.cpp
+    ../../src/api/tushare/spec.cpp
+    # codec
     ../../src/codec/binary_decoder_L2.cpp
     ../../src/codec/binary_encoder_L2.cpp
+    ../../src/codec/json_config.cpp
     ../../src/codec/L2_Validator.cpp
-    ../../src/worker/encoding_worker.cpp
-    ../../src/worker/sequential_worker.cpp
+    # features
+    ../../src/features/FeatureMeta.cpp
+    ../../src/features/Method/CS.cpp
+    ../../src/features/Method/Fundamental.cpp
+    # worker
     ../../src/worker/crosssectional_worker.cpp
+    ../../src/worker/encoding_worker.cpp
+    ../../src/worker/feature_progress.cpp
     ../../src/worker/io_worker.cpp
-    ../../src/features/FundamentalDaily.cpp
-    ../../src/features/CSMethods.cpp
+    ../../src/worker/prefetch_worker.cpp
+    ../../src/worker/sequential_worker.cpp
+    # gui
     ../../src/gui/Gui.cpp
     ../../src/gui/Tasks.cpp
     ../../src/gui/coro/CoroManager.cpp
-    ../../src/gui/task_icon_bar/TaskIconBar.cpp
+    ../../src/gui/util/Latex.cpp
     ../../src/gui/task_icon_bar/CoroNetwork.cpp
+    ../../src/gui/task_icon_bar/TaskIconBar.cpp
+    # gui / task_database
+    ../../src/gui/task_database/TaskDatabase.cpp
     ../../src/gui/task_database/services/AssetLoader.cpp
-    ../../src/gui/task_database/services/StateManager.cpp
-    ../../src/gui/task_database/services/FundamentalService.cpp
-    ../../src/gui/task_database/services/ScanService.cpp
-    ../../src/gui/task_database/services/L2DatabaseService.cpp
     ../../src/gui/task_database/services/EncodingService.cpp
-    ../../src/gui/task_database/ui/TabOverview.cpp
-    ../../src/gui/task_database/ui/TabTable.cpp
+    ../../src/gui/task_database/services/FundamentalService.cpp
+    ../../src/gui/task_database/services/L2DatabaseService.cpp
+    ../../src/gui/task_database/services/ScanService.cpp
+    ../../src/gui/task_database/services/StateManager.cpp
+    ../../src/gui/task_database/ui/CrossSectionAnalysis.cpp
     ../../src/gui/task_database/ui/TabBrowser.cpp
     ../../src/gui/task_database/ui/TabEncode.cpp
-    ../../src/gui/task_database/ui/CrossSectionAnalysis.cpp
-    ../../src/gui/task_database/TaskDatabase.cpp
-    ../../src/gui/task_features/services/ComputeService.cpp
-    ../../src/gui/task_features/services/DistService.cpp
-    ../../src/gui/task_features/services/TimeSeriesService.cpp
-    ../../src/gui/task_features/services/TransformService.cpp
-    ../../src/gui/task_features/ui/TabFeature.cpp
-    ../../src/gui/task_features/ui/TabCompute.cpp
-    ../../src/gui/task_features/ui/TabTransform.cpp
-    ../../src/gui/task_features/ui/TabDist.cpp
-    ../../src/gui/task_features/ui/TabTimeSeries.cpp
-    ../../src/gui/task_features/ui/TabOrderFlow.cpp
+    ../../src/gui/task_database/ui/TabOverview.cpp
+    ../../src/gui/task_database/ui/TabTable.cpp
+    # gui / task_features
     ../../src/gui/task_features/TaskFeatures.cpp
+    ../../src/gui/task_features/services/ComputeService.cpp
+    ../../src/gui/task_features/services/CorrService.cpp
+    ../../src/gui/task_features/services/DistService.cpp
+    ../../src/gui/task_features/services/OrderFlowService.cpp
+    ../../src/gui/task_features/services/PreviewService.cpp
+    ../../src/gui/task_features/services/TransformService.cpp
+    ../../src/gui/task_features/ui/Common.cpp
+    ../../src/gui/task_features/ui/TabCompute.cpp
+    ../../src/gui/task_features/ui/TabCorr.cpp
+    ../../src/gui/task_features/ui/TabDist.cpp
+    ../../src/gui/task_features/ui/TabFeature.cpp
+    ../../src/gui/task_features/ui/TabOrderFlow.cpp
+    ../../src/gui/task_features/ui/TabTransform.cpp
+    # gui / task_factors (GPU 后端 .cu / stub 在下方 op_check 段按 FACTOR_CUDA 一并挂到 app_main)
+    ../../src/gui/task_factors/TaskFactors.cpp
+    ../../src/gui/task_factors/services/FactorsService.cpp
+    ../../src/gui/task_factors/services/OperatorsService.cpp
+    ../../src/gui/task_factors/ui/TabFactors.cpp
+    ../../src/gui/task_factors/ui/TabInspect.cpp
+    ../../src/gui/task_factors/ui/TabOperators.cpp
+    # gui / 其他 task
     ../../src/gui/task_settings/TaskSettings.cpp
     ../../src/gui/task_system_info/TaskSystemInfo.cpp
     ../../src/gui/task_tools/TaskTools.cpp
     ../../src/gui/task_tools/ui/TabLatex.cpp
+    # 入口 + 第三方
     ../../src/main.cpp
     ../../package/tracy/public/TracyClient.cpp
+    ../../package/yyjson/yyjson.c
 )
 
 # Add GUI backend implementation
@@ -252,83 +287,385 @@ else()
 endif()
 
 set(HEADERS
-    ../../include/api/bigquant/dai.hpp
-    ../../include/api/bigquant/spec.hpp
-    ../../include/api/bigquant/pipeline.hpp
-    ../../include/api/tushare/http.hpp
-    ../../include/api/tushare/spec.hpp
-    ../../include/api/tushare/parse.hpp
-    ../../include/api/tushare/pipeline.hpp
-    ../../include/misc/date.hpp
-    ../../include/misc/fs.hpp
-    ../../include/misc/parquet.hpp
-    ../../include/misc/schedule.hpp
-    ../../include/misc/system_metrics.hpp
-    ../../include/misc/cross_platform.hpp
-    ../../package/yyjson/yyjson.h
-    ../../include/misc/timer.hpp
-    ../../include/misc/print.hpp
-    ../../include/misc/progress_single.hpp
-    ../../include/misc/progress_parallel.hpp
-    ../../include/misc/affinity.hpp
-    ../../include/misc/logging.hpp
-    ../../include/misc/file_check.hpp
-    ../../include/misc/archive.hpp
-    ../../include/misc/profiler.hpp
-    ../../include/define/CBuffer.hpp
-    ../../include/codec/json_config.hpp
-    ../../include/codec/binary_decoder_L2.hpp
-    ../../include/codec/binary_encoder_L2.hpp
-    ../../include/codec/L2_DataType.hpp
-    ../../include/codec/L2_Validator.hpp
-    ../../include/features/FeaturesDefine.hpp
-    ../../include/features/Backend/FeatureReader.hpp
-    ../../include/features/Backend/FeatureStoreConfig.hpp
-    ../../include/features/Backend/FeatureStore.hpp
-    ../../include/features/Backend/ZstdHelper.hpp
-    ../../include/features/FeaturesMinute/Minute_Sequential.hpp
-    ../../include/features/ComputeGraph.hpp
-    ../../include/features/FeaturesTick/Tick_Sequential.hpp
-    ../../include/features/FeaturesMinute/Minute_Crosssection.hpp
-    ../../include/features/FeaturesTick/Tick_Crosssection.hpp
-    ../../include/features/CoreSequential.hpp
-    ../../include/features/CoreCrosssection.hpp
-    ../../include/lob/LimitOrderBookDefine.hpp
-    ../../include/lob/LimitOrderBook.hpp
-    ../../include/worker/encoding_worker.hpp
-    ../../include/worker/sequential_worker.hpp
-    ../../include/worker/crosssectional_worker.hpp
-    ../../include/worker/io_worker.hpp
-    ../../include/shared/Config.hpp
+    # shared
+    ../../include/shared/Analysis.hpp
     ../../include/shared/Asset.hpp
     ../../include/shared/AssetInfo.hpp
-    ../../include/shared/OrderFlow.hpp
-    ../../include/shared/Feature.hpp
+    ../../include/shared/Config.hpp
+    ../../include/shared/Correlation.hpp
     ../../include/shared/Dist.hpp
-    ../../include/shared/TimeSeries.hpp
-    ../../include/shared/Transform.hpp
-    ../../include/shared/TaskState.hpp
+    ../../include/shared/Feature.hpp
+    ../../include/shared/FeaturePreview.hpp
+    ../../include/shared/OrderFlow.hpp
     ../../include/shared/SharedData.hpp
+    ../../include/shared/TaskState.hpp
+    ../../include/shared/Transform.hpp
+    # misc
+    ../../include/misc/affinity.hpp
+    ../../include/misc/archive.hpp
+    ../../include/misc/cross_platform.hpp
+    ../../include/misc/date.hpp
+    ../../include/misc/file_check.hpp
+    ../../include/misc/fs.hpp
+    ../../include/misc/logging.hpp
+    ../../include/misc/parquet.hpp
+    ../../include/misc/print.hpp
+    ../../include/misc/profiler.hpp
+    ../../include/misc/progress_parallel.hpp
+    ../../include/misc/progress_single.hpp
+    ../../include/misc/schedule.hpp
+    ../../include/misc/system_metrics.hpp
+    ../../include/misc/timer.hpp
+    # api
+    ../../include/api/bigquant/dai.hpp
+    ../../include/api/bigquant/pipeline.hpp
+    ../../include/api/bigquant/spec.hpp
+    ../../include/api/tushare/http.hpp
+    ../../include/api/tushare/parse.hpp
+    ../../include/api/tushare/pipeline.hpp
+    ../../include/api/tushare/spec.hpp
+    # codec
+    ../../include/codec/binary_decoder_L2.hpp
+    ../../include/codec/binary_encoder_L2.hpp
+    ../../include/codec/json_config.hpp
+    ../../include/codec/L2_DataType.hpp
+    ../../include/codec/L2_Validator.hpp
+    # define / lob
+    ../../include/define/CBuffer.hpp
+    ../../include/lob/LimitOrderBook.hpp
+    ../../include/lob/LimitOrderBookDefine.hpp
+    # features
+    ../../include/features/ComputeGraph.hpp
+    ../../include/features/CoreCrosssection.hpp
+    ../../include/features/CoreSequential.hpp
+    ../../include/features/FeaturesDefine.hpp
+    ../../include/features/MetaFlag.hpp
+    ../../include/features/TimeIndex.hpp
+    ../../include/features/Backend/DayBatchPlane.hpp
+    ../../include/features/Backend/FeatureLevels.hpp
+    ../../include/features/Backend/FeatureRead.hpp
+    ../../include/features/Backend/FeatureStore.hpp
+    ../../include/features/Backend/FeatureStoreConfig.hpp
+    ../../include/features/Backend/SparseCodec.hpp
+    ../../include/features/Backend/ZstdCodec.hpp
+    # worker
+    ../../include/worker/encoding_worker.hpp
+    ../../include/worker/feature_workers.hpp
+    # gui
     ../../include/gui/Config.hpp
     ../../include/gui/Gui.hpp
     ../../include/gui/Tasks.hpp
     ../../include/gui/coro/CoroManager.hpp
-    ../../include/gui/task_icon_bar/TaskIconBar.hpp
     ../../include/gui/task_icon_bar/CoroNetwork.hpp
+    ../../include/gui/task_icon_bar/TaskIconBar.hpp
+    # gui / task_database
+    ../../include/gui/task_database/TaskDatabase.hpp
     ../../include/gui/task_database/models/SharedTypes.hpp
     ../../include/gui/task_database/services/ClassifierService.hpp
     ../../include/gui/task_database/services/FundamentalService.hpp
-    ../../include/gui/task_database/services/ScanService.hpp
     ../../include/gui/task_database/services/L2DatabaseService.hpp
+    ../../include/gui/task_database/services/ScanService.hpp
     ../../include/gui/task_database/services/StateManager.hpp
+    ../../include/gui/task_database/ui/TabBrowser.hpp
     ../../include/gui/task_database/ui/TabOverview.hpp
     ../../include/gui/task_database/ui/TabTable.hpp
-    ../../include/gui/task_database/ui/TabBrowser.hpp
-    ../../include/gui/task_database/TaskDatabase.hpp
+    # gui / 其他 task
     ../../include/gui/task_settings/TaskSettings.hpp
     ../../include/gui/task_system_info/TaskSystemInfo.hpp
-    ../../include/gui/task_terminal/TaskTerminal.hpp
+    # 第三方
+    ../../package/yyjson/yyjson.h
 )
+
+# ============================================================================
+# 生成物两份 (build 目录), 切开"字段表消费者"与"算子代码消费者"的编译依赖:
+#   FieldsGenerated.hpp  宏文本汇总, 不 #include 任何算子头 —— NODE_/FIELDS_/helper 宏
+#                        原样抽自算子文件 (逐 token 一致) + NODES(N) + L*_FIELDS(X) + node_deps.
+#                        消费者 = FeatureStoreConfig (写端布局/指纹) / FeatureMeta.cpp (GUI 元数据).
+#                        只改算子实现体 → 本文件内容不变 (file(CONFIGURE) 不重写) → 消费者不重编.
+#   NodesGenerated.hpp   全部算子 #include + NODE_PREV_* 声明链 —— 只给 ComputeGraph (构图端) 用.
+#                        消费者 = sequential_worker / OrderFlowService (经 LOB→CoreSequential).
+#   节点实例和落盘列直接写在算子文件里 (include/features/Operator/{TS,CS}/<分类>/**/*.hpp: TS/ 时序节点, CS/ 截面列; 方法在 Method/):
+#     #define NODE_<Name>(N)         N(<Name>, (OpType), (ctor inputs), compute_trigger, flush_trigger)
+#     #define FIELDS_<LVL>_<Owner>(X, CAT1) X(code, CAT1, ...)   LVL ∈ {L0, L1}; Owner = 节点名, 或非节点列 (CS/LABEL/FLAG) 的任意名字
+#   依赖 = ctor inputs 里出现的 "<Up>." (Up.out() / Depth.bid_qty ...), 不需要任何 include.
+#   此处: glob → 正则抽 NODE_/FIELDS_ → 分层拓扑排序 (同层按发现序 = 路径序) → 生成
+#     NODES(N) / NODE_PREV_<Name> (声明链, 让顺序错误变成编译错误) /
+#     LEVEL_{0,1}_FIELDS(X) 和 #include 清单.
+#   CMAKE_CONFIGURE_DEPENDS 盯住每个文件内容: 改动后下次 build 自动重新 configure.
+# ============================================================================
+set(DAG_SCAN_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../include/features)
+file(GLOB_RECURSE DAG_SCAN_FILES CONFIGURE_DEPENDS
+    ${DAG_SCAN_ROOT}/Operator/TS/*.hpp
+    ${DAG_SCAN_ROOT}/Operator/CS/*.hpp)
+list(SORT DAG_SCAN_FILES)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${DAG_SCAN_FILES})
+
+set(DAG_NODES "") # 全部节点名 (发现序)
+set(DAG_FIELD_OWNERS "") # 有任一 FIELDS_ 宏的名字 (节点或非算子列)
+set(DAG_CATEGORIES "") # Operator/TS/<分类> 或 Operator/CS/<分类> 的目录名
+set(DAG_CAT2S "") # 字段表中实际出现过的二级分类 token
+set(DAG_GEN_INCLUDES "")
+set(DAG_GEN_MACROS "") # 抽取的 #define/#undef 行 (FieldsGenerated 内联)
+set(DAG_MACRO_NAMES "") # 抽取宏名 (NodesGenerated 先 #undef 再 include 算子头, 免重复定义诊断)
+foreach(scan_file ${DAG_SCAN_FILES})
+    file(RELATIVE_PATH scan_rel ${CMAKE_CURRENT_SOURCE_DIR}/../../include ${scan_file})
+    file(RELATIVE_PATH scan_op_rel ${DAG_SCAN_ROOT}/Operator ${scan_file})
+    string(REPLACE "/" ";" scan_parts "${scan_op_rel}")
+    list(LENGTH scan_parts scan_parts_len)
+    if(scan_parts_len LESS 3)
+        message(FATAL_ERROR "Operator 文件必须放在 Operator/TS/<分类>/ 或 Operator/CS/<分类>/ 下: ${scan_rel}")
+    endif()
+    list(GET scan_parts 1 scan_cat)
+    if(NOT scan_cat IN_LIST DAG_CATEGORIES)
+        list(APPEND DAG_CATEGORIES ${scan_cat})
+    endif()
+    file(READ ${scan_file} scan_src)
+    string(REGEX REPLACE "\\\\\n" " " scan_src "${scan_src}") # 续行拼成一行
+    set(scan_defs "${scan_src}")
+    string(REGEX REPLACE "(^|\n) *//[^\n]*" "\n" scan_defs "${scan_defs}")
+    string(REGEX MATCHALL "(^|\n) *#define NODE_[A-Za-z0-9_]+\\(" node_defs "${scan_defs}")
+    string(REGEX MATCHALL "(^|\n) *#define FIELDS_(L0|L1)_[A-Za-z0-9_]+\\(" field_defs "${scan_defs}")
+    string(REGEX MATCHALL "X\\([^,\n]+, *CAT1, *[A-Za-z0-9_]+," cat2_uses "${scan_defs}")
+    foreach(cat2_use ${cat2_uses})
+        string(REGEX REPLACE ".*CAT1, *([A-Za-z0-9_]+),.*" "\\1" cat2 "${cat2_use}")
+        if(NOT cat2 IN_LIST DAG_CAT2S)
+            list(APPEND DAG_CAT2S ${cat2})
+        endif()
+    endforeach()
+    if(NOT node_defs AND NOT field_defs)
+        continue()
+    endif()
+    string(APPEND DAG_GEN_INCLUDES "#include \"${scan_rel}\"\n")
+    # 抽出该文件全部 #define/#undef 行 (NODE_/FIELDS_/helper 宏), 原样内联进 FieldsGenerated.hpp.
+    # 分号先换占位符 (CMake 列表分隔符), 逐行还原; #define 加 #ifndef 守卫 (算子头先included 时跳过).
+    string(REPLACE ";" "@SEMICOLON@" scan_nosemi "${scan_src}")
+    string(REGEX MATCHALL "(^|\n)[ \t]*#[ \t]*(define|undef)[ \t][^\n]*" macro_lines "${scan_nosemi}")
+    string(APPEND DAG_GEN_MACROS "// ---- ${scan_rel} ----\n")
+    foreach(macro_line ${macro_lines})
+        string(REGEX REPLACE "^\n" "" macro_line "${macro_line}")
+        string(REPLACE "@SEMICOLON@" ";" macro_line "${macro_line}")
+        if(macro_line MATCHES "#[ \t]*define[ \t]+([A-Za-z0-9_]+)")
+            set(macro_name ${CMAKE_MATCH_1})
+            string(APPEND DAG_GEN_MACROS "#ifndef ${macro_name}\n${macro_line}\n#endif\n")
+            if(NOT macro_name IN_LIST DAG_MACRO_NAMES)
+                list(APPEND DAG_MACRO_NAMES ${macro_name})
+            endif()
+        else()
+            string(APPEND DAG_GEN_MACROS "${macro_line}\n")
+        endif()
+    endforeach()
+    string(APPEND DAG_GEN_MACROS "\n")
+    foreach(node_def ${node_defs})
+        string(REGEX REPLACE ".*#define NODE_([A-Za-z0-9_]+)\\(" "\\1" node_name "${node_def}")
+        if(node_name IN_LIST DAG_NODES)
+            message(FATAL_ERROR "NODE_${node_name} 重复定义 (${scan_rel})")
+        endif()
+        list(APPEND DAG_NODES ${node_name})
+        set(DAG_FILE_${node_name} ${scan_rel})
+        # 依赖 = 该行里所有 "<Ident>." (先全收, 排序时只认节点名)
+        # 单口引用 Up.out(Up.port) / Up.y[Up.port] 另记成 "Up.port" (GUI 依赖解析按口过滤, 不把上游整节点的字段都算进来);
+        # 其余形态 (Up.out() / Up.outs() / Up.y / Up.member) = 整节点
+        string(REGEX MATCH "(^|\n) *#define NODE_${node_name}\\([^\n]*" node_line "${scan_defs}")
+        set(port_ref_re "[A-Za-z_][A-Za-z0-9_]*\\.(out\\( *[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z0-9_]+ *\\)|y\\[ *[A-Za-z_][A-Za-z0-9_]*\\.[A-Za-z0-9_]+ *\\])")
+        string(REGEX MATCHALL "${port_ref_re}" port_refs "${node_line}")
+        string(REGEX REPLACE "${port_ref_re}" " " node_rest "${node_line}")
+        string(REGEX MATCHALL "[A-Za-z_][A-Za-z0-9_]*\\." node_refs "${node_rest}")
+        set(DAG_DEPS_${node_name} "")    # 节点名 (拓扑排序用)
+        set(DAG_DEPREFS_${node_name} "") # "Up" / "Up.port" (node_deps::TABLE 用)
+        foreach(ref ${node_refs})
+            string(REGEX REPLACE "\\.$" "" ref "${ref}")
+            list(APPEND DAG_DEPS_${node_name} ${ref})
+            list(APPEND DAG_DEPREFS_${node_name} ${ref})
+        endforeach()
+        foreach(ref ${port_refs})
+            string(REGEX REPLACE "^([A-Za-z_][A-Za-z0-9_]*)\\.(out\\(|y\\[) *[A-Za-z_][A-Za-z0-9_]*\\.([A-Za-z0-9_]+) *.$" "\\1;\\3" up_port "${ref}")
+            list(GET up_port 0 up)
+            list(GET up_port 1 port)
+            list(APPEND DAG_DEPS_${node_name} ${up})
+            list(APPEND DAG_DEPREFS_${node_name} "${up}.${port}")
+        endforeach()
+    endforeach()
+    foreach(field_def ${field_defs})
+        string(REGEX REPLACE ".*#define FIELDS_(L0|L1)_([A-Za-z0-9_]+)\\(" "\\1;\\2" lvl_owner "${field_def}")
+        list(GET lvl_owner 0 lvl)
+        list(GET lvl_owner 1 owner)
+        if(DAG_HAS_${lvl}_${owner})
+            message(FATAL_ERROR "FIELDS_${lvl}_${owner} 重复定义 (${scan_rel})")
+        endif()
+        set(DAG_HAS_${lvl}_${owner} TRUE)
+        set(DAG_CAT_${lvl}_${owner} "${scan_cat}")
+        if(NOT owner IN_LIST DAG_FIELD_OWNERS)
+            list(APPEND DAG_FIELD_OWNERS ${owner})
+        endif()
+    endforeach()
+endforeach()
+
+# 分层拓扑排序: 每轮取出全部依赖已就位的节点 (按发现序), 无进展即成环.
+set(DAG_ORDER "")
+set(dag_remaining ${DAG_NODES})
+while(dag_remaining)
+    set(dag_progress FALSE)
+    foreach(node_name ${dag_remaining})
+        set(ready TRUE)
+        foreach(dep ${DAG_DEPS_${node_name}})
+            if(dep IN_LIST DAG_NODES AND NOT dep IN_LIST DAG_ORDER)
+                set(ready FALSE)
+                break()
+            endif()
+        endforeach()
+        if(ready)
+            list(APPEND DAG_ORDER ${node_name})
+            list(REMOVE_ITEM dag_remaining ${node_name})
+            set(dag_progress TRUE)
+        endif()
+    endforeach()
+    if(NOT dag_progress)
+        message(FATAL_ERROR "节点依赖成环: ${dag_remaining}")
+    endif()
+endwhile()
+
+# NodesGenerated 在 include 算子头前先 #undef 全部抽取宏 (FieldsGenerated 可能已定义同名守卫宏),
+# 让算子头内的定义成为现行定义, 两种 include 顺序都无重复定义诊断.
+set(DAG_GEN_UNDEFS "")
+foreach(macro_name ${DAG_MACRO_NAMES})
+    string(APPEND DAG_GEN_UNDEFS "#undef ${macro_name}\n")
+endforeach()
+
+set(DAG_GEN_NODES "#define NODES(N)")
+set(DAG_GEN_PREV "")
+set(dag_prev DAG_Root)
+foreach(node_name ${DAG_ORDER})
+    string(APPEND DAG_GEN_NODES " \\\n  NODE_${node_name}(N)")
+    string(APPEND DAG_GEN_PREV "#define NODE_PREV_${node_name} ${dag_prev}\n")
+    set(dag_prev DAG_${node_name})
+endforeach()
+string(APPEND DAG_GEN_PREV "#define DAG_LAST ${dag_prev}\n")
+
+# 节点上游依赖 (仅保留指向真实节点的引用, 过滤掉 tick_data 等源; 去重)
+# 生成 node_deps::TABLE: {node, deps[], count}, 项 = "Up" (整节点) 或 "Up.port" (单口), 供 GUI 特征依赖解析使用
+set(DAG_GEN_DEP_ARRAYS "")
+set(DAG_GEN_DEP_TABLE "")
+set(dep_idx 0)
+foreach(node_name ${DAG_ORDER})
+    set(dep_list "")
+    foreach(dep ${DAG_DEPREFS_${node_name}})
+        string(REGEX REPLACE "\\..*$" "" dep_node "${dep}")
+        if(dep_node IN_LIST DAG_ORDER AND NOT dep IN_LIST dep_list)
+            list(APPEND dep_list ${dep})
+        endif()
+    endforeach()
+    list(LENGTH dep_list dep_count)
+    string(APPEND DAG_GEN_DEP_ARRAYS "  inline constexpr const char* const deps_${dep_idx}[] = {")
+    set(first TRUE)
+    foreach(dep ${dep_list})
+        if(NOT first)
+            string(APPEND DAG_GEN_DEP_ARRAYS ", ")
+        endif()
+        string(APPEND DAG_GEN_DEP_ARRAYS "\"${dep}\"")
+        set(first FALSE)
+    endforeach()
+    string(APPEND DAG_GEN_DEP_ARRAYS "};\n")
+    string(APPEND DAG_GEN_DEP_TABLE "  {\"${node_name}\", deps_${dep_idx}, ${dep_count}},\n")
+    math(EXPR dep_idx "${dep_idx} + 1")
+endforeach()
+# 字段: 先按节点拓扑序, 再非算子列 (按发现序)
+set(dag_field_order ${DAG_ORDER})
+foreach(owner ${DAG_FIELD_OWNERS})
+    if(NOT owner IN_LIST DAG_NODES)
+        list(APPEND dag_field_order ${owner})
+    endif()
+endforeach()
+set(DAG_GEN_FIELDS "")
+foreach(lvl L0 L1) # 层名与 FeaturesDefine.hpp ALL_LEVELS 一致, 生成 <LVL>_FIELDS(X)
+    string(APPEND DAG_GEN_FIELDS "#define ${lvl}_FIELDS(X)")
+    foreach(owner ${dag_field_order})
+        if(DAG_HAS_${lvl}_${owner})
+            set(field_cat "${DAG_CAT_${lvl}_${owner}}")
+            string(APPEND DAG_GEN_FIELDS " \\\n  FIELDS_${lvl}_${owner}(X, \"${field_cat}\")")
+        endif()
+    endforeach()
+    string(APPEND DAG_GEN_FIELDS "\n\n")
+endforeach()
+list(LENGTH DAG_ORDER DAG_N)
+list(SORT DAG_CATEGORIES)
+list(SORT DAG_CAT2S)
+set(DAG_GEN_CATEGORIES "")
+foreach(cat ${DAG_CATEGORIES})
+    string(APPEND DAG_GEN_CATEGORIES "  \"${cat}\",\n")
+endforeach()
+set(DAG_GEN_CAT2S "")
+foreach(cat2 ${DAG_CAT2S})
+    string(APPEND DAG_GEN_CAT2S "  \"${cat2}\",\n")
+endforeach()
+list(LENGTH DAG_CATEGORIES DAG_CAT_N)
+list(LENGTH DAG_CAT2S DAG_CAT2_N)
+file(CONFIGURE
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/features/FeatureCategoriesGenerated.hpp
+    CONTENT
+    "#pragma once
+
+#include <array>
+
+inline constexpr std::array<const char *, ${DAG_CAT_N}> FeatureCategoryL1_ALL = {
+${DAG_GEN_CATEGORIES}};
+
+inline constexpr std::array<const char *, ${DAG_CAT2_N}> FeatureCategoryL2_ALL = {
+${DAG_GEN_CAT2S}};
+"
+    @ONLY
+    NEWLINE_STYLE UNIX
+)
+file(CONFIGURE
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/features/FieldsGenerated.hpp
+    CONTENT
+    "#pragma once
+
+#include <cstddef>
+#include <iterator>
+
+// AUTO-GENERATED by cpp/projects/main/CMakeLists.txt — 不要手动编辑.
+// 字段表/节点宏汇总, 不 #include 任何算子头: NODE_/FIELDS_/helper 宏文本原样抽自
+// include/features/Operator/{TS,CS}/<分类>/**/*.hpp (逐 token 一致; #ifndef 守卫兼容
+// 算子头先 include 的 TU). 消费者 = FeatureStoreConfig / FeatureMeta.cpp —— 只改算子
+// 实现体时本文件内容不变 (不重写, 消费者不重编); 改宏行 (增删特征/调参) 才重写.
+
+${DAG_GEN_MACROS}
+// 节点表 (拓扑序 = DAG 声明序 = 同一触发域内执行序)
+${DAG_GEN_NODES}
+
+// 落盘字段表 (按层; 行序 = 列序)
+${DAG_GEN_FIELDS}
+
+// 节点上游依赖 (仅真实节点, 拓扑序; GUI 特征依赖解析用). 项 = \"Up\" 整节点 / \"Up.port\" 单口 (Up.out(Up.port) 形态)
+namespace node_deps {
+  struct NodeDepsEntry { const char* node; const char* const* deps; size_t count; };
+${DAG_GEN_DEP_ARRAYS}
+  inline constexpr NodeDepsEntry TABLE[] = {
+${DAG_GEN_DEP_TABLE}  };
+  inline constexpr size_t COUNT = std::size(TABLE);
+}
+"    @ONLY
+    NEWLINE_STYLE UNIX
+)
+file(CONFIGURE
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/generated/features/NodesGenerated.hpp
+    CONTENT
+    "#pragma once
+
+// AUTO-GENERATED by cpp/projects/main/CMakeLists.txt — 不要手动编辑.
+// 算子头 #include 清单 + DAG 声明链 (${DAG_N} 个节点, 按输入引用分层拓扑排序).
+// 只给构图端 (ComputeGraph.hpp) 用; 字段表消费者走 FieldsGenerated.hpp (不随算子实现体重编).
+
+// 先 #undef 抽取宏 (本 TU 可能已 include FieldsGenerated.hpp), 让算子头内定义成为现行定义
+${DAG_GEN_UNDEFS}
+${DAG_GEN_INCLUDES}#include \"features/FieldsGenerated.hpp\" // NODES(N) / 字段表 / node_deps (守卫宏全部跳过)
+
+// 声明链: DAG_<name> : NODE_PREV_<name>, 节点只看得到排在自己前面的节点, 顺序错误即编译错误
+${DAG_GEN_PREV}"    @ONLY
+    NEWLINE_STYLE UNIX
+)
+
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/generated)
 
 # ============================================================================
 # Executable Configuration
@@ -346,42 +683,121 @@ endif()
 # api / parquet 路径用 NaN 标记缺失值, 与 -ffast-math
 # (-ffinite-math-only) 冲突会出错, 必须 precise math.
 set_source_files_properties(
+    # shared
+    ../../src/shared/Analysis.cpp
+    ../../src/shared/AssetAxis.cpp
+    ../../src/shared/AssetInfo.cpp
+    ../../src/shared/Config.cpp
+    ../../src/shared/Correlation.cpp
+    ../../src/shared/Dist.cpp
+    ../../src/shared/FeaturePreview.cpp
+    ../../src/shared/OrderFlow.cpp
+    ../../src/shared/Transform.cpp
+    # misc
     ../../src/misc/date.cpp
+    ../../src/misc/format.cpp
     ../../src/misc/fs.cpp
     ../../src/misc/parquet.cpp
     ../../src/misc/schedule.cpp
+    # api
     ../../src/api/bigquant/dai.cpp
-    ../../src/api/bigquant/spec.cpp
     ../../src/api/bigquant/pipeline.cpp
+    ../../src/api/bigquant/spec.cpp
     ../../src/api/tushare/http.cpp
-    ../../src/api/tushare/spec.cpp
     ../../src/api/tushare/parse.cpp
     ../../src/api/tushare/pipeline.cpp
-    ../../src/features/FundamentalDaily.cpp
-    ../../src/features/CSMethods.cpp
+    ../../src/api/tushare/spec.cpp
+    # codec
     ../../src/codec/json_config.cpp
-    ../../src/shared/Config.cpp
-    ../../src/shared/AssetAxis.cpp
-    ../../src/shared/AssetInfo.cpp
-    ../../src/shared/Dist.cpp
-    ../../src/shared/Transform.cpp
+    # features
+    ../../src/features/Method/CS.cpp
+    ../../src/features/Method/Fundamental.cpp
+    # gui
+    ../../src/gui/task_database/TaskDatabase.cpp
     ../../src/gui/task_database/services/AssetLoader.cpp
     ../../src/gui/task_database/services/FundamentalService.cpp
-    ../../src/gui/task_database/services/ScanService.cpp
     ../../src/gui/task_database/services/L2DatabaseService.cpp
+    ../../src/gui/task_database/services/ScanService.cpp
     ../../src/gui/task_database/services/StateManager.cpp
-    ../../src/gui/task_database/TaskDatabase.cpp
-    ../../src/gui/task_database/ui/TabTable.cpp
     ../../src/gui/task_database/ui/CrossSectionAnalysis.cpp
-    ../../src/gui/task_features/ui/TabFeature.cpp
-    ../../src/gui/task_features/ui/TabTransform.cpp
+    ../../src/gui/task_database/ui/TabTable.cpp
+    ../../src/gui/task_features/services/OrderFlowService.cpp
+    ../../src/gui/task_features/ui/Common.cpp
+    ../../src/gui/task_features/ui/TabCorr.cpp
     ../../src/gui/task_features/ui/TabDist.cpp
-    ../../src/gui/task_features/ui/TabTimeSeries.cpp
+    ../../src/gui/task_features/ui/TabFeature.cpp
     ../../src/gui/task_features/ui/TabOrderFlow.cpp
+    ../../src/gui/task_features/ui/TabTransform.cpp
+    # factor 契约头 (Contract.hpp: isfinite 入口/出口) 的所有消费者, 与 op_check 同待遇;
+    # stub 只在 FACTOR_CUDA=OFF 时挂给 app_main (.cu 走 -Xcompiler, 不在此列)
+    ../../src/factor/op_check_gpu_stub.cpp
+    ../../src/gui/task_factors/TaskFactors.cpp
+    ../../src/gui/task_factors/services/FactorsService.cpp
+    ../../src/gui/task_factors/services/OperatorsService.cpp
+    ../../src/gui/task_factors/ui/TabFactors.cpp
+    ../../src/gui/task_factors/ui/TabInspect.cpp
+    ../../src/gui/task_factors/ui/TabOperators.cpp
     ../../src/gui/task_tools/TaskTools.cpp
     ../../src/gui/task_tools/ui/TabLatex.cpp
+    # microtex 头 (nums.h: POS_INF = infinity()) 的消费者, -ffinite-math-only 下是 UB
+    ../../src/gui/util/Latex.cpp
     PROPERTIES COMPILE_OPTIONS "${PRECISE_MATH_FLAG}"
 )
+
+# ============================================================================
+# op_check: 因子算子三方对拍 (stream 实盘流式 / cpu 挖掘向量 / gpu 挖掘 CUDA; OpTable.hpp 展开)
+# ============================================================================
+# 只依赖 factor/*.hpp, 无 GUI / Arrow / Python. 整 target precise math:
+# 退化判据 (disp_ok / den_ok) 与 guard 依赖受控浮点, -ffast-math 下会失效.
+# GPU 后端 (op_check_gpu.cu 或 stub) 同时挂给 app_main: GUI Factors→Operators 页经同一 GpuRun.hpp 调 GPU.
+option(FACTOR_CUDA "编译 GPU 算子后端 (nvcc)" OFF)
+set(FACTOR_CUDA_ARCH "native" CACHE STRING "GPU 架构算力号, native = 探测本机 GPU")
+
+set(FACTOR_GPU_SOURCE ../../src/factor/op_check_gpu_stub.cpp)
+if(FACTOR_CUDA)
+    # 必须走 nvcc: clang 21 最高只认到 CUDA 12.8, 本机是 13.x (13 删掉了 clang 依赖的
+    # texture_fetch_functions.h 等旧头), -x cuda 直接编不过.
+    # 宿主侧仍是 clang++ -std=c++23, CUDA 侧是 nvcc+g++ -std=c++20;
+    # 两边只通过 GpuRun.hpp 的 POD 接口相见, libstdc++ ABI 相同, 可直接链接.
+    # apt 的 cuda-toolkit-* 装到 /usr/local/cuda-<ver>/ 并挂 /usr/local/cuda 软链, 但不进 PATH;
+    # 这里显式给上, 省掉每个终端的 export. 先探再 enable: enable_language(CUDA) 只认 PATH,
+    # 且找不到 nvcc 时只抛 CMake 内部错.
+    find_program(CMAKE_CUDA_COMPILER nvcc PATHS /usr/local/cuda/bin)
+    if(NOT CMAKE_CUDA_COMPILER)
+        message(FATAL_ERROR "找不到 nvcc: sudo apt install cuda-toolkit-13-0 (NVIDIA apt 源)\n")
+    endif()
+    enable_language(CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    find_package(CUDAToolkit REQUIRED)
+    # CUB 头 (TS/CS Gpu.cuh 的 #include <cub/cub.cuh>): CUDA 13 起从 include/cub/ 挪到
+    # include/cccl/cub/, nvcc 自动把 include/cccl 加进搜索路径, 故源码里写法不变.
+    # 两种布局都认; 都找不到 = toolkit 装残了 (pip 的 nvidia-* 运行时包不含 CUB), 配置期就炸.
+    find_path(FACTOR_CUB_DIR cub/cub.cuh
+        PATHS ${CUDAToolkit_INCLUDE_DIRS} ${CUDAToolkit_TARGET_DIR}/include
+        PATH_SUFFIXES cccl
+        NO_DEFAULT_PATH)
+    if(NOT FACTOR_CUB_DIR)
+        message(FATAL_ERROR "缺 cub/cub.cuh: sudo apt install cuda-toolkit-13-0 (NVIDIA apt 源)\n")
+    endif()
+    set(FACTOR_GPU_SOURCE ../../src/factor/op_check_gpu.cu)
+endif()
+
+add_executable(op_check ../../src/factor/op_check.cpp ${FACTOR_GPU_SOURCE})
+target_compile_options(op_check PRIVATE $<$<COMPILE_LANGUAGE:CXX>:${PRECISE_MATH_FLAG}>)
+target_sources(app_main PRIVATE ${FACTOR_GPU_SOURCE})
+
+if(FACTOR_CUDA)
+    # CUDA_STANDARD 显式给: app_main 在 set(CMAKE_CUDA_STANDARD) 之前就建了, 不会从变量初始化
+    foreach(tgt op_check app_main)
+        set_target_properties(${tgt} PROPERTIES CUDA_ARCHITECTURES "${FACTOR_CUDA_ARCH}" CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON)
+        target_compile_options(${tgt} PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${PRECISE_MATH_FLAG}>)
+        target_link_libraries(${tgt} PRIVATE CUDA::cudart)
+    endforeach()
+    message(STATUS "factor: GPU 后端 ON (arch=${FACTOR_CUDA_ARCH}, CUDA ${CUDAToolkit_VERSION}, CUB ${FACTOR_CUB_DIR}) → op_check + app_main")
+else()
+    message(STATUS "factor: GPU 后端 OFF (op_check 两方对拍; GUI Operators 页 GPU 列 n/a)")
+endif()
 
 # ============================================================================
 # GUI Dependencies and Libraries
@@ -414,7 +830,9 @@ else()
     message(STATUS "✓ OpenGL found: ${OPENGL_LIBRARIES}")
 endif()
 
-message(STATUS "✓ Windows SDK available (Win32 API)")
+if(IS_WINDOWS)
+    message(STATUS "✓ Windows SDK available (Win32 API)")
+endif()
 message(STATUS "All GUI dependencies satisfied")
 message(STATUS "")
 

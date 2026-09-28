@@ -1,8 +1,13 @@
 #include "shared/Feature.hpp"
 
+#include <cassert>
+#include <cstring>
+
 // ============================================================================
 // Feature Constructor
 // ============================================================================
+// init_from_compile_time 的定义在 src/features/FeatureMeta.cpp (唯一依赖生成字段表的
+// 元数据 TU) —— 本文件与字段表解耦, 增删改特征不重编.
 
 Feature::Feature() {
   // Initialize metadata from compile-time arrays on construction
@@ -13,19 +18,14 @@ Feature::Feature() {
 // Feature::Metadata Implementation
 // ============================================================================
 
-void Feature::Metadata::init_from_compile_time() {
-  // Copy from constexpr arrays to runtime vectors (for filtering/sorting)
-  features_l0.assign(FeatureMetadataRegistry::FEATURES_L0,
-                     FeatureMetadataRegistry::FEATURES_L0 + FeatureMetadataRegistry::COUNT_L0);
-
-  features_l1.assign(FeatureMetadataRegistry::FEATURES_L1,
-                     FeatureMetadataRegistry::FEATURES_L1 + FeatureMetadataRegistry::COUNT_L1);
-
-  // Mark level for each feature
-  for (auto &f : features_l0)
-    f.level = 0;
-  for (auto &f : features_l1)
-    f.level = 1;
+size_t Feature::Metadata::col_of(size_t level, const char *code) const {
+  assert(level < LEVEL_COUNT);
+  const auto &list = features[level];
+  for (size_t i = 0; i < list.size(); ++i)
+    if (std::strcmp(list[i].code, code) == 0)
+      return i;
+  assert(false && "字段表里找不到该列");
+  return 0;
 }
 
 // ============================================================================
@@ -36,16 +36,13 @@ void Feature::Selection::clear() {
   filter_data_type.clear();
   filter_cat_l1.clear();
   filter_cat_l2.clear();
-  filter_norm_method.clear();
-  primary_feature_idx = -1;
-  secondary_features.clear();
+  filter_ts_method.clear();
+  filter_cs_method.clear();
+  selected_features.clear();
 }
 
 // ============================================================================
 // Feature Implementation
 // ============================================================================
 
-void Feature::clear() {
-  selection.clear();
-  // analysis留空,以后扩展
-}
+void Feature::clear() { selection.clear(); }

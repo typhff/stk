@@ -1,235 +1,180 @@
 #pragma once
 
-#include "../FeaturesDefine.hpp"
+#include "FeatureLevels.hpp" // 稳定层: feature_storage_t / FieldInfo / LevelInfo / 文件布局 / 编码选型
+#include "features/FeaturesDefine.hpp"
+#include "features/FieldsGenerated.hpp" // CMake 从算子文件汇总 (宏文本, 不含算子 #include): NODES(N) / L0_FIELDS(X) / L1_FIELDS(X)
+#include "features/Method/TS.hpp"       // OP 行 Tf (FieldInfo.ts_tf → 指纹; RowWriter 落盘套用)
+#include "features/TimeIndex.hpp"       // ALL_LEVELS 的 rows 参数 (L0_ROWS / L1_ROWS) 在此展开
 #include <array>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
+#include <string_view>
 
 // ============================================================================
-// FEATURE STORE CONFIGURATION - AUTO-GENERATED
+// FEATURE STORE CONFIGURATION — 全部由字段表 (FIELDS_*, CMake 汇总) + ALL_LEVELS 编译期展开
 // ============================================================================
-// Fully macro-driven, generic (no hardcoded level/field count):
-// - Flat [T][F_total][A] layout (no structs, optimal cache/SIMD)
-// - Variable-width fields (width=1 or 30 for LOB)
-// - Compile-time offset/width calculation
-// - Extensible: add new level by adding 3 macros (see instructions below)
-// ============================================================================
-
-// ============================================================================
-// STORAGE TYPE
-// ============================================================================
-// _Float16: Native compiler support (Clang/GCC)
-// - 50% memory/disk vs float32
-// - Hardware accelerated (F16C, AVX-512 FP16, ARM NEON)
-// - Sufficient precision: ±65504, ~3.3 decimal digits
-// - Auto conversion: float <-> _Float16
-using feature_storage_t = _Float16;
-
-// ============================================================================
-// LEVEL METADATA
+// 写端专用 (FeatureStore / Core* / FeatureMeta.cpp): 编译期表保住常量定址折叠.
+// 读端/GUI 走 FeatureLevels.hpp 的 level_info(lvl) (运行时), 不依赖本文件 ——
+// 增删改特征只重编写端 + FeatureMeta.cpp.
+//   布局: 每层平铺 [T][F_total][A], data[(t * F_total + offset) * A + a]
+//   每层 <LVL> ∈ ALL_LEVELS 生成:
+//     <LVL>_FIELD_INFO[]     每列 {code, width, valid, kind} (宽 / 有效性 / 类型均由 SRC 列推出)
+//     <LVL>_FIELD_OFFSETS[]  列下标 → 行内偏移
+//     <LVL>_Field::<code>    列下标枚举 (非偏移)
+//     <LVL>_FINGERPRINT      字段表指纹 (落文件头)
+//   汇总成 LEVELS[lvl] (LevelInfo), 编译期/运行时按层下标取 rows / width / offsets / fingerprint.
+//   字段格式: X(code, cat_l1, cat_l2, name_en, name_cn, desc, formula, SRC)
 // ============================================================================
 
-// Level count
-#define COUNT_LEVEL(level_name, level_num, fields) +1
-constexpr size_t LEVEL_COUNT = 0 ALL_LEVELS(COUNT_LEVEL);
-
-// Level indices: L0_INDEX, L1_INDEX, L2_INDEX, ...
-#define GENERATE_LEVEL_INDEX(level_name, level_num, fields) \
-  constexpr size_t level_name##_INDEX = level_num;
-ALL_LEVELS(GENERATE_LEVEL_INDEX)
-
-// Level capacities (from LEVEL_CONFIGS)
-constexpr size_t MAX_ROWS_PER_LEVEL[LEVEL_COUNT] = {
-    LEVEL_CONFIGS[0].max_capacity(),
-    LEVEL_CONFIGS[1].max_capacity(),
-};
+// ============================================================================
+// 节点 flush 域 (OP 列的层 / 有效性标志由此推出)
+// ============================================================================
+namespace node_flush {
+#define NODE_FLUSH_ONE(name, type, args, ...) constexpr Trigger name = NODE_FLUSH(__VA_ARGS__);
+NODES(NODE_FLUSH_ONE)
+#undef NODE_FLUSH_ONE
+} // namespace node_flush
 
 // ============================================================================
-// FIELD METADATA - PART 1: Auxiliary Macros (Per-Level)
+// 字段: 每层一张 FieldInfo 表 + 偏移 + 下标枚举 (FieldInfo 结构体在 FeatureLevels.hpp)
 // ============================================================================
+#define FIELD_INFO_ONE(code, c1, c2, en, cn, desc, formula, src) {#code, SRC_WIDTH_##src, SRC_VALID_##src, SRC_KIND_##src, SRC_TS_TF_##src},
+#define FIELD_CODE_ONE(code, c1, c2, en, cn, desc, formula, src) code,
 
-// Field format: X(code, width, valid_type, data_type, cat_l1, cat_l2, norm_method, PSD, name_en, name_cn, description, formula)
-
-// Count auxiliary (level-agnostic)
-#define COUNT_FIELD(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) +1
-
-// Width extractors (per-level)
-#define GENERATE_FIELD_WIDTH_L0(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) width,
-#define GENERATE_FIELD_WIDTH_L1(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) width,
-
-// Index extractors (per-level)
-#define GENERATE_FIELD_INDEX_L0(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) code,
-#define GENERATE_FIELD_INDEX_L1(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) code,
-
-// Type metadata extractors (per-level)
-#define GENERATE_FIELD_TYPE_META_L0(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  {L0_FieldOffset::code, FeatureDataType::dtype},
-#define GENERATE_FIELD_TYPE_META_L1(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  {L1_FieldOffset::code, FeatureDataType::dtype},
-
-// ============================================================================
-// FIELD METADATA - PART 2: Compile-Time Utilities
-// ============================================================================
-
-// Array sum (for total width calculation)
-constexpr size_t array_sum(const size_t *arr, size_t count) {
-  size_t sum = 0;
-  for (size_t i = 0; i < count; ++i)
-    sum += arr[i];
-  return sum;
-}
-
-// Cumulative offsets from widths
 template <size_t N>
-constexpr auto generate_offsets(const size_t (&widths)[N]) {
+constexpr auto field_offsets(const FieldInfo (&f)[N]) {
   std::array<size_t, N> offsets{};
   size_t acc = 0;
   for (size_t i = 0; i < N; ++i) {
     offsets[i] = acc;
-    acc += widths[i];
+    acc += f[i].width;
   }
   return offsets;
 }
+template <size_t N>
+constexpr size_t total_width(const FieldInfo (&f)[N]) {
+  size_t w = 0;
+  for (size_t i = 0; i < N; ++i)
+    w += f[i].width;
+  return w;
+}
+// 某类型 (LB 等) 列的首下标 / 个数 (标签回填按此定位, 不依赖列名)
+template <size_t N>
+constexpr size_t first_of_kind(const FieldInfo (&f)[N], FeatureDataType k) {
+  for (size_t i = 0; i < N; ++i)
+    if (f[i].kind == k)
+      return i;
+  return N;
+}
+template <size_t N>
+constexpr size_t count_of_kind(const FieldInfo (&f)[N], FeatureDataType k) {
+  size_t c = 0;
+  for (size_t i = 0; i < N; ++i)
+    c += f[i].kind == k;
+  return c;
+}
+// 同类型列必须连续 (标签组按下标区间写)
+template <size_t N>
+constexpr bool kind_contiguous(const FieldInfo (&f)[N], FeatureDataType k) {
+  const size_t b = first_of_kind(f, k), c = count_of_kind(f, k);
+  for (size_t i = b; i < b + c; ++i)
+    if (f[i].kind != k)
+      return false;
+  return true;
+}
 
-// ============================================================================
-// FIELD METADATA - PART 3: Generated Constants/Arrays (Generic)
-// ============================================================================
-
-// 1. Field counts: L0_FIELD_COUNT, L1_FIELD_COUNT, ...
-#define GENERATE_FIELD_COUNT(level_name, level_num, fields) \
-  constexpr size_t level_name##_FIELD_COUNT = 0 fields(COUNT_FIELD);
-ALL_LEVELS(GENERATE_FIELD_COUNT)
-
-// 2. Field widths: L0_FIELD_WIDTHS[], L1_FIELD_WIDTHS[], ...
-#define GENERATE_FIELD_WIDTHS(level_name, level_num, fields) \
-  inline constexpr size_t level_name##_FIELD_WIDTHS[] = {    \
-      fields(GENERATE_FIELD_WIDTH_##level_name)};
-ALL_LEVELS(GENERATE_FIELD_WIDTHS)
-
-// 3. Field offsets: L0_FIELD_OFFSETS[], L1_FIELD_OFFSETS[], ...
-#define GENERATE_FIELD_OFFSETS(level_name, level_num, fields) \
-  inline constexpr auto level_name##_FIELD_OFFSETS = generate_offsets(level_name##_FIELD_WIDTHS);
-ALL_LEVELS(GENERATE_FIELD_OFFSETS)
-
-// 4. Total widths: L0_TOTAL_WIDTH, L1_TOTAL_WIDTH, ...
-#define GENERATE_TOTAL_WIDTH(level_name, level_num, fields) \
-  constexpr size_t level_name##_TOTAL_WIDTH = array_sum(level_name##_FIELD_WIDTHS, level_name##_FIELD_COUNT);
-ALL_LEVELS(GENERATE_TOTAL_WIDTH)
-
-// 5. Field index enums: L0_FieldOffset::*, L1_FieldOffset::*, ...
-//    (Use L*_FIELD_OFFSETS[idx] to get actual offset in flat array)
-//    (Use L*_FIELD_WIDTHS[idx] to get field width)
-#define GENERATE_FIELD_INDEX_ENUM(level_name, level_num, fields) \
-  namespace level_name##_FieldOffset {                           \
-    enum : size_t {                                              \
-      fields(GENERATE_FIELD_INDEX_##level_name)                  \
-    };                                                           \
+#define GENERATE_LEVEL_FIELDS(name, num, fields, rows, psd, columnar, xor_delta)                     \
+  inline constexpr FieldInfo name##_FIELD_INFO[] = {fields(FIELD_INFO_ONE)};                         \
+  constexpr size_t name##_FIELD_COUNT = std::size(name##_FIELD_INFO);                                \
+  inline constexpr auto name##_FIELD_OFFSETS = field_offsets(name##_FIELD_INFO);                     \
+  constexpr size_t name##_TOTAL_WIDTH = total_width(name##_FIELD_INFO);                              \
+  namespace name##_Field {                                                                           \
+    enum : size_t { fields(FIELD_CODE_ONE) }; /* 列下标 (非偏移); 偏移用 <LVL>_FIELD_OFFSETS[idx] */ \
   }
-ALL_LEVELS(GENERATE_FIELD_INDEX_ENUM)
+ALL_LEVELS(GENERATE_LEVEL_FIELDS)
 
-// 6. Field type metadata: L0_FIELD_TYPES[], L1_FIELD_TYPES[], ...
-struct FieldTypeMeta {
-  size_t offset; // field index, not actual offset (use L*_FIELD_OFFSETS[offset])
-  FeatureDataType type;
+// ============================================================================
+// 每个字段的"来源" (GUI 特征依赖解析用)
+//   OP(node[,port]) → 节点名 (如 "Book") + 口名 (单口节点 ""); CS(lvl,src,...) → 源字段 code; 其余 → ""
+//   口名配合 node_deps::TABLE 的 "Up.port" 项: 下游只引用某一口时, 依赖只算该口的字段
+// ============================================================================
+struct FieldSource {
+  const char *code;   // 字段 code
+  const char *source; // 节点名 (OP) / 源字段 code (CS) / 空 (LABEL/FLAG)
+  const char *port;   // 口名 (OP 多口) / 空
 };
-
-#define GENERATE_FIELD_TYPE_METAS(level_name, level_num, fields) \
-  inline constexpr FieldTypeMeta level_name##_FIELD_TYPES[] = {  \
-      fields(GENERATE_FIELD_TYPE_META_##level_name)};
-ALL_LEVELS(GENERATE_FIELD_TYPE_METAS)
-
-// 7. Total widths array: FIELDS_PER_LEVEL[lvl] = F_total for [T][F][A] indexing
-#define GENERATE_FIELDS_PER_LEVEL_ENTRY(level_name, level_num, fields) level_name##_TOTAL_WIDTH,
-constexpr size_t FIELDS_PER_LEVEL[LEVEL_COUNT] = {
-    ALL_LEVELS(GENERATE_FIELDS_PER_LEVEL_ENTRY)};
-
-// ============================================================================
-// FIELD COUNT BY DATA TYPE (TS, CS, LB, META)
-// ============================================================================
-// 按 data_type 统计字段宽度 (用于确定输出buffer大小)
-
-// Helper: count width if data_type matches
-#define COUNT_WIDTH_IF_TS(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  + (FeatureDataType::dtype == FeatureDataType::TS ? (width) : 0)
-#define COUNT_WIDTH_IF_CS(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  + (FeatureDataType::dtype == FeatureDataType::CS ? (width) : 0)
-#define COUNT_WIDTH_IF_LB(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  + (FeatureDataType::dtype == FeatureDataType::LB ? (width) : 0)
-#define COUNT_WIDTH_IF_META(code, width, vtype, dtype, c1, c2, norm, psd, en, cn, desc, formula) \
-  + (FeatureDataType::dtype == FeatureDataType::META ? (width) : 0)
-
-// 8. Type widths per level: L0_TS_WIDTH, L0_CS_WIDTH, ..., L2_META_WIDTH
-#define GENERATE_TYPE_WIDTHS(level_name, level_num, fields)                     \
-  constexpr size_t level_name##_TS_WIDTH = 0 fields(COUNT_WIDTH_IF_TS);         \
-  constexpr size_t level_name##_CS_WIDTH = 0 fields(COUNT_WIDTH_IF_CS);         \
-  constexpr size_t level_name##_LB_WIDTH = 0 fields(COUNT_WIDTH_IF_LB);         \
-  constexpr size_t level_name##_META_WIDTH = 0 fields(COUNT_WIDTH_IF_META);
-ALL_LEVELS(GENERATE_TYPE_WIDTHS)
+#define SRCSRC_OP(code, node, ...) #node
+#define SRCSRC_CS(code, lvl, src, ...) #src
+#define SRCSRC_LABEL(code) ""
+#define SRCSRC_FLAG(code) ""
+#define SRCPORT_OP_3(node, tf, m) ""
+#define SRCPORT_OP_4(node, port, tf, m) #port
+#define SRCPORT_OP(code, ...) SRC_OP_PICK(__VA_ARGS__, SRCPORT_OP_4, SRCPORT_OP_3, , )(__VA_ARGS__)
+#define SRCPORT_CS(...) ""
+#define SRCPORT_LABEL(code) ""
+#define SRCPORT_FLAG(code) ""
+#define FIELD_SOURCE_ONE(code, c1, c2, en, cn, desc, formula, src) {#code, SRC_DISPATCH(SRCSRC, code, src), SRC_DISPATCH(SRCPORT, code, src)},
+#define GENERATE_LEVEL_SOURCES(name, num, fields, rows, psd, columnar, xor_delta) \
+  inline constexpr FieldSource name##_FIELD_SOURCE[] = {fields(FIELD_SOURCE_ONE)};
+ALL_LEVELS(GENERATE_LEVEL_SOURCES)
 
 // ============================================================================
-// DEPTH METADATA (separate from levels)
+// 编译期一致性检查: 列所在层 == 来源允许的层
+//   OP → 节点 flush 域 (onMinute→L1, 其余→L0); CS/LABEL → L0/L1; FLAG 任意
 // ============================================================================
+#define SRC_LEVEL_OP(node, ...) level_of(node_flush::node)
+#define SRC_LEVEL_CS(...) kLevel
+#define SRC_LEVEL_LABEL kLevel
+#define SRC_LEVEL_FLAG kLevel
+#define CHECK_FIELD_ONE(code, c1, c2, en, cn, desc, formula, src) \
+  static_assert(SRC_LEVEL_##src == kLevel, "field level != source level: " #code);
+#define GENERATE_CHECK_LEVEL(name, num, fields, rows, psd, columnar, xor_delta) \
+  namespace name##_level_check {                                                \
+    constexpr int kLevel = num;                                                 \
+    fields(CHECK_FIELD_ONE)                                                     \
+  }
+ALL_LEVELS(GENERATE_CHECK_LEVEL)
 
-// Depth field count
-constexpr size_t DEPTH_FIELD_COUNT = 0 DEPTH_FIELDS(COUNT_FIELD);
-
-// Depth field widths
-inline constexpr size_t DEPTH_FIELD_WIDTHS[] = { DEPTH_FIELDS(GENERATE_FIELD_WIDTH_L0) };
-
-// Depth field offsets
-inline constexpr auto DEPTH_FIELD_OFFSETS = generate_offsets(DEPTH_FIELD_WIDTHS);
-
-// Depth total width
-constexpr size_t DEPTH_TOTAL_WIDTH = array_sum(DEPTH_FIELD_WIDTHS, DEPTH_FIELD_COUNT);
-
-// Depth field enum
-namespace DepthFieldOffset {
-  enum : size_t {
-    DEPTH_FIELDS(GENERATE_FIELD_INDEX_L0)
-  };
+// ============================================================================
+// 字段表指纹 (写入文件头, 读取时比对; 表改了旧文件立刻报错而非静默错位)
+//   FNV-1a 64 over "code:width:kind" 逐字段拼接 (顺序敏感)
+// ============================================================================
+constexpr uint64_t fnv1a_str(uint64_t h, const char *s) {
+  for (; *s; ++s)
+    h = (h ^ static_cast<uint8_t>(*s)) * 0x100000001b3ULL;
+  return h;
 }
-
-// Depth 张量 T 维: 分钟频 (与 L1 同 T)。分钟内多次盘口更新覆盖同一行,
-// 行终值 = 该分钟最后一次快照 (分钟末盘口)。
-constexpr size_t DEPTH_ROWS = MAX_ROWS_PER_LEVEL[1];
-
-// ============================================================================
-// STORAGE LAYOUT (No Structs)
-// ============================================================================
-// Flat [T][F_total][A] layout for optimal cache/SIMD performance
-// Access: data[t * F_total * A + f_offset * A + a]
-//   where f_offset = L*_FIELD_OFFSETS[field_idx]
-//         F_total  = FIELDS_PER_LEVEL[level]
-// ============================================================================
-
-// ============================================================================
-// ACCESS UTILITIES - Runtime Field Lookup
-// ============================================================================
-
-// Pointer arrays for runtime level indexing
-#define GENERATE_WIDTHS_PTR(level_name, level_num, fields) level_name##_FIELD_WIDTHS,
-#define GENERATE_OFFSETS_PTR(level_name, level_num, fields) level_name##_FIELD_OFFSETS.data(),
-
-inline constexpr const size_t *FIELD_WIDTHS_PTRS[LEVEL_COUNT] = {
-    ALL_LEVELS(GENERATE_WIDTHS_PTR)};
-
-inline constexpr const size_t *FIELD_OFFSETS_PTRS[LEVEL_COUNT] = {
-    ALL_LEVELS(GENERATE_OFFSETS_PTR)};
-
-// Runtime accessors
-inline constexpr size_t get_field_offset(size_t level_idx, size_t field_idx) {
-  return FIELD_OFFSETS_PTRS[level_idx][field_idx];
+constexpr uint64_t fnv1a_u64(uint64_t h, uint64_t v) {
+  for (int i = 0; i < 8; ++i)
+    h = (h ^ ((v >> (8 * i)) & 0xff)) * 0x100000001b3ULL;
+  return h;
 }
-
-inline constexpr size_t get_field_width(size_t level_idx, size_t field_idx) {
-  return FIELD_WIDTHS_PTRS[level_idx][field_idx];
+template <size_t N>
+constexpr uint64_t table_fingerprint(const FieldInfo (&f)[N]) {
+  uint64_t h = 0xcbf29ce484222325ULL;
+  for (size_t i = 0; i < N; ++i) {
+    h = fnv1a_u64(fnv1a_u64(fnv1a_str(h, f[i].code), f[i].width), static_cast<uint64_t>(f[i].kind));
+    if (f[i].ts_tf != ts::TfId::None) // Tf 改变落盘值; None 不折入, 旧文件 (无 Tf 时代) 指纹不变
+      h = fnv1a_u64(h, static_cast<uint64_t>(f[i].ts_tf));
+  }
+  return h;
 }
+#define GENERATE_FINGERPRINT(name, num, fields, rows, psd, columnar, xor_delta) \
+  constexpr uint64_t name##_FINGERPRINT = table_fingerprint(name##_FIELD_INFO);
+ALL_LEVELS(GENERATE_FINGERPRINT)
 
-// Usage example:
-//   feature_storage_t* base = ...;  // level data
-//   size_t t = ..., a = ..., field_idx = L0_FieldOffset::tick_ret_z;
-//   size_t f_offset = get_field_offset(0, field_idx);  // or L0_FIELD_OFFSETS[field_idx]
-//   size_t f_width = get_field_width(0, field_idx);    // or L0_FIELD_WIDTHS[field_idx]
-//   size_t F = FIELDS_PER_LEVEL[0];  // L0_TOTAL_WIDTH
-//   size_t A = num_assets;
-//   // Single value:  base[t * F * A + f_offset * A + a]
-//   // Full width:    &base[t * F * A + f_offset * A + a] through [f_offset + f_width - 1]
+// ============================================================================
+// 层表: LEVELS[lvl] — 编译期版本 (写端定址折叠; LevelInfo 结构体在 FeatureLevels.hpp)
+// 运行时入口 level_info(lvl) 在 FeatureMeta.cpp 定义, 指向本表.
+// ============================================================================
+#define LEVEL_INFO_ONE(name, num, fields, rows, psd, columnar, xor_delta) \
+  {#name, rows, name##_TOTAL_WIDTH, name##_FIELD_COUNT, name##_FIELD_INFO, name##_FIELD_OFFSETS.data(), name##_FINGERPRINT, psd, columnar, xor_delta},
+inline constexpr LevelInfo LEVELS[] = {ALL_LEVELS(LEVEL_INFO_ONE)};
+static_assert(std::size(LEVELS) == LEVEL_COUNT, "LEVELS 与 ALL_LEVELS 项数一致");
+#define CHECK_LEVEL_INDEX(name, num, fields, rows, psd, columnar, xor_delta) \
+  static_assert(std::string_view(LEVELS[num].level_name) == #name, "ALL_LEVELS index must equal position");
+ALL_LEVELS(CHECK_LEVEL_INDEX)
+
+static_assert(LEVELS[0].rows - 1 == TRADE_SECONDS_PER_DAY && LEVELS[1].rows - 1 == TRADE_MINUTES_PER_DAY,
+              "每层落盘 T 必须是 有效行数 + 1 哨兵行");

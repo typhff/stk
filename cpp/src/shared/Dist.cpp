@@ -1,555 +1,457 @@
 #include "shared/Dist.hpp"
-#include "features/FeaturesDefine.hpp"
-#include "features/Backend/FeatureReader.hpp"
-#include "math/cluster/Ward1D.hpp"
+#include "features/Backend/DayBatchPlane.hpp"
+#include "features/Backend/FeatureRead.hpp"
+#include "misc/date.hpp"
 #include "misc/profiler.hpp"
-#include "shared/Asset.hpp"
-#include "shared/Feature.hpp"
 
-#include <array>
-#include <cassert>
+#include <barrier>
+#include <cmath>
+#include <thread>
 
-// ============================================================================
-// Helper: Date parsing
-// ============================================================================
+using namespace analysis;
 
 namespace {
 
-// Parse "YYYYMMDD" -> (year, month, day)
-std::tuple<uint16_t, uint8_t, uint8_t> parse_date(const std::string &date) {
-  assert(date.size() == 8);
-  uint16_t year = std::stoi(date.substr(0, 4));
-  uint8_t month = std::stoi(date.substr(4, 2));
-  uint8_t day = std::stoi(date.substr(6, 2));
-  return {year, month, day};
+// ============================================================================
+// W2 偏移 (发布侧派生): 均值校准的 Wasserstein-L2 偏移距离, 相对上一批末的
+// 全局分位参考 —— 随批次推进逐批收敛, UI 只消费成品.
+// ============================================================================
+
+struct W2Ref {
+  std::array<float, kW2Deciles> q{};
+  float mean = 0.0f;
+  bool valid = false;
+};
+
+// 分位查询: exportICDF 的 u 网格等距 → 直接定址 + 线性插值 (免二分)
+float quantile_at(const KLLcache::LinePtr &icdf, double q) {
+  assert(icdf.n >= 2);
+  const double u0 = icdf.x[0], u1 = icdf.x[icdf.n - 1];
+  if (q <= u0)
+    return icdf.y[0];
+  if (q >= u1)
+    return icdf.y[icdf.n - 1];
+  const double f = (q - u0) / (u1 - u0) * static_cast<double>(icdf.n - 1);
+  const size_t lo = static_cast<size_t>(f);
+  const double t = f - static_cast<double>(lo);
+  return static_cast<float>(icdf.y[lo] + t * (icdf.y[lo + 1] - icdf.y[lo]));
 }
 
-// Zeller's congruence: weekday (Mon=0, Sun=6)
-uint8_t calc_weekday(uint16_t y, uint8_t m, uint8_t d) {
-  if (m < 3) {
-    m += 12;
-    y -= 1;
+float compute_w2(const KLLcache::LinePtr &icdf, float mean, const W2Ref &ref) {
+  const float shift = mean - ref.mean;
+  float sum_sq = 0.0f;
+  for (int d = 0; d < kW2Deciles; ++d) {
+    const float qi = quantile_at(icdf, 0.05 * (d + 1));
+    const float diff = (qi - shift) - ref.q[d];
+    sum_sq += diff * diff;
   }
-  int q = d, M = m, K = y % 100, J = y / 100;
-  int h = (q + (13 * (M + 1)) / 5 + K + K / 4 + J / 4 - 2 * J) % 7;
-  return static_cast<uint8_t>((h + 5) % 7);
+  return std::sqrt(sum_sq / kW2Deciles);
+}
+
+// 聚合槽成线的最少样本 (小面板, 有形即画)
+constexpr size_t kMinAggSamples = 10;
+
+void fill_slots(std::vector<AggPdf> &snap, const std::vector<KLLcache> &slots) {
+  assert(snap.size() == slots.size());
+  for (size_t i = 0; i < slots.size(); ++i)
+    snap[i].fill(slots[i], kMinAggSamples);
+}
+
+void merge_slots(std::vector<KLLcache> &dst, const std::vector<KLLcache> &src) {
+  assert(dst.size() == src.size());
+  for (size_t i = 0; i < dst.size(); ++i)
+    dst[i].mergeWith(src[i]);
 }
 
 } // namespace
 
 // ============================================================================
-// Build Single Month
+// Runtime: worker 私有状态 (UI 不看)
 // ============================================================================
 
-void Dist::build_month(size_t cache_idx, const std::string &features_dir,
-                       const Feature &feature, const Asset &asset) {
-  TraceN("BuildMonth");
+struct Dist::Runtime {
+  struct DayGroup {
+    uint32_t begin, end;
+    uint16_t month;
+    uint8_t weekday;
+  }; // shard.agg_samples 按天切片 → months / by_weekday
+  struct TodRun {
+    uint32_t begin, end;
+    uint8_t bin;
+  }; // 同日内桶连续段 → by_tod
 
-  assert(cache_idx < cache.size());
-  auto &mc = cache[cache_idx];
+  // 每线程私有: 扫描缓冲 + 聚合槽副本. 重活全在锁外做完; 批末两两归约到 shard 0.
+  // shard 0 的聚合槽即全程累加器 (归约后不清), 其余 shard 每批归约后清零.
+  struct Shard {
+    std::vector<float> samples;     // Phase 扫描: 单资产本批全量样本 → 该资产 sketch
+    std::vector<float> agg_samples; // Phase 扫描: stride 抽样样本 → 聚合槽 (下面两表索引它)
+    std::vector<DayGroup> day_groups;
+    std::vector<TodRun> tod_runs;
+    std::vector<KLLcache> months;     // [n_months]
+    std::vector<KLLcache> by_weekday; // [7]
+    std::vector<KLLcache> by_tod;     // [kTodBins]
+    KLLcache global{kAggKllCapacity, kAggKllResolution};
+    Integrity integrity;
 
-  if (compute.cancel.load())
-    return;
-
-  const int level = feature.selection.selected_level;
-  const int primary_idx = feature.selection.primary_feature_idx;
-  assert(primary_idx >= 0);
-  assert(level >= 0 && level < 2);
-
-  const size_t n_assets = asset.items.size();
-  mc.init(n_assets);
-
-  // Get feature metadata for valid_type (constexpr branch elimination)
-  const FeatureMetadata *meta_list = nullptr;
-  size_t meta_count = 0;
-  if (level == 0) {
-    meta_list = feature.metadata.features_l0.data();
-    meta_count = feature.metadata.features_l0.size();
-  } else {
-    meta_list = feature.metadata.features_l1.data();
-    meta_count = feature.metadata.features_l1.size();
-  }
-
-  // Determine columns to load
-  std::vector<size_t> columns = {static_cast<size_t>(primary_idx)};
-
-  L2::ValidType valid_type = L2::ValidType::ALL;
-  if (primary_idx >= 0 && static_cast<size_t>(primary_idx) < meta_count) {
-    valid_type = meta_list[primary_idx].valid_type;
-  }
-
-  // Find valid flag index
-  if (valid_type != L2::ValidType::ALL) {
-    const char *flag_name = (valid_type == L2::ValidType::DEPTH) ? "_depth_valid" : "_data_valid";
-    for (size_t i = 0; i < meta_count; ++i) {
-      if (std::strcmp(meta_list[i].code, flag_name) == 0) {
-        columns.push_back(i);
-        break;
-      }
+    void merge_from(const Shard &o) {
+      merge_slots(months, o.months);
+      merge_slots(by_weekday, o.by_weekday);
+      merge_slots(by_tod, o.by_tod);
+      global.mergeWith(o.global);
+      integrity.add(o.integrity);
     }
-  }
-
-  // Batch load entire month (columnar compressed format)
-  FeatureReader reader(features_dir);
-  std::string year = mc.month.substr(0, 4);
-  std::string month_str = mc.month.substr(4, 2);
-
-  FeatureReader::MonthTensor month_tensor;
-  {
-    TraceN("PreallocateTensor");
-    month_tensor.preallocate(n_assets, 31, columns.size(), level);
-  }
-
-  {
-    TraceN("LoadMonthData");
-    reader.load_month_columns(year, month_str, columns, month_tensor);
-  }
-
-  const size_t A = month_tensor.A;
-  assert(A == n_assets);
-  const size_t F_selected = columns.size();
-  const bool has_valid_flag = (F_selected > 1);
-
-  // Pre-allocate sample buffers
-  size_t total_T = month_tensor.day_offsets.back();
-  std::vector<float> month_samples;
-  std::vector<std::vector<float>> asset_samples(A);
-  std::vector<std::vector<float>> hour_samples(24);
-  std::vector<std::vector<float>> weekday_samples(7);
-
-  {
-    TraceN("PreallocateSamples");
-    month_samples.reserve(total_T * A);
-    for (auto &v : asset_samples)
-      v.reserve(total_T);
-    for (auto &v : hour_samples)
-      v.reserve((total_T * A) / 24);
-    for (auto &v : weekday_samples)
-      v.reserve((total_T * A) / 7);
-  }
-
-  // Prepare per-day feature cache for this month (all assets)
-  std::vector<FeatureCache::DayCache> month_feature_days;
-  month_feature_days.resize(month_tensor.dates.size());
-  for (size_t d = 0; d < month_tensor.dates.size(); ++d) {
-    month_feature_days[d].date = month_tensor.dates[d];
-    month_feature_days[d].init(A);
-  }
-
-  // Process entire month (zero-copy pointers into month_tensor.data)
-  {
-    TraceN("ProcessSamples");
-    for (size_t day_idx = 0; day_idx < month_tensor.dates.size(); ++day_idx) {
-      TraceN("ProcessDay");
-      if (compute.cancel.load())
-        return;
-
-      // Parse date for weekday (cached)
-      auto [year_val, month_val, day] = parse_date(month_tensor.dates[day_idx]);
-      uint8_t weekday = calc_weekday(year_val, month_val, day);
-
-      size_t t_start = month_tensor.day_offsets[day_idx];
-      size_t t_end = month_tensor.day_offsets[day_idx + 1];
-
-      auto &day_fc = month_feature_days[day_idx];
-
-      for (size_t t = t_start; t < t_end; ++t) {
-        size_t local_t = t - t_start;
-
-        // Convert time index to clock hour (按小时整数边界分配)
-        uint8_t hour;
-        if (level == 0) {
-          // Level 0 (tick/second): use L0_to_Clock
-          ClockTime time = L0_to_Clock(local_t);
-          hour = time.hour;
-        } else {
-          // Level 1 (minute): use L1_to_Clock
-          ClockTime time = L1_to_Clock(local_t);
-          hour = time.hour;
-        }
-
-        // Zero-copy pointers into month tensor
-        const feature_storage_t *values = &month_tensor.data[t * F_selected * A];
-        const feature_storage_t *valid_flags = has_valid_flag ? &month_tensor.data[t * F_selected * A + A] : nullptr;
-
-        for (size_t a = 0; a < A; ++a) {
-          float val = static_cast<float>(values[a]);
-          mc.integrity.n_total++;
-
-          // Check valid flag
-          if (valid_flags && static_cast<float>(valid_flags[a]) <= 0.5f)
-            continue;
-
-          // Check NaN/Inf (branchless where possible)
-          if (val != val) {
-            mc.integrity.n_nan++;
-            continue;
-          }
-          if (val > 1e38f) {
-            mc.integrity.n_pos_inf++;
-            continue;
-          }
-          if (val < -1e38f) {
-            mc.integrity.n_neg_inf++;
-            continue;
-          }
-
-          // Count zero
-          if (val == 0.0f)
-            mc.integrity.n_zero++;
-
-          // Accumulate valid samples
-          mc.integrity.n_valid++;
-          mc.integrity.update_minmax(val);
-          month_samples.push_back(val);
-          asset_samples[a].push_back(val);
-          hour_samples[hour].push_back(val);
-          weekday_samples[weekday].push_back(val);
-
-          // ================================================================
-          // Feature Cache: resample to minute-level OHLC (all assets)
-          // ================================================================
-          {
-            auto &asset_bars = day_fc.asset_bars[a];
-            if (level == 0) {
-              // L0 秒级 → 分钟级 OHLC
-              size_t min_idx = L0_to_L1(local_t);
-              assert(min_idx < 255);
-              asset_bars[min_idx].update(val);
-            } else {
-              // L1 分钟级 → 直接使用
-              assert(local_t < 255);
-              asset_bars[local_t].update(val);
-            }
-          }
-        }
-      }
-
+    void clear_agg() {
+      clear_slots(months);
+      clear_slots(by_weekday);
+      clear_slots(by_tod);
+      global.clear();
+      integrity.clear();
     }
-  }
+  };
 
-  // Add feature cache days (thread-safe)
-  feature_cache.add_days(std::move(month_feature_days));
+  DayBatchPlane plane;                  // [A][批天][分钟] 资产主序批平面 (f16) + IO 暂存
+  std::vector<KLLcache> asset_klls;     // [A] 每资产累积 sketch
+  std::vector<AssetLine> lines_staging; // [A] 扫描线程各写各槽, 批末与 lines 交换
+  std::vector<AggPdf> months_snap;      // [n_months] 发布 staging (锁外填, 短锁 swap)
+  std::vector<AggPdf> weekday_snap;     // [7]
+  std::vector<AggPdf> tod_snap;         // [kTodBins]
+  W2Ref w2_ref;                         // 上一批末的全局分位参考 (completion 更新, 扫描只读)
+  std::vector<Shard> shards;            // [n_threads]
 
-  // Batch insert once per month (amortized allocation)
-  {
-    TraceN("BuildDist");
-    {
-      TraceN("AddTotal");
-      if (!month_samples.empty())
-        mc.total.addBatch(month_samples);
+  // 容量准备 (幂等, 尺寸对得上零分配), 返回线程数
+  size_t prepare(size_t A, size_t n_months, size_t n_cols, size_t agg_stride) {
+    TraceN("DistPrepare"); // 首帧账目: 批平面 + 全资产 sketch + n_threads × 聚合 sketch
+    const auto [n_threads, n_io] = thread_layout(A);
+    const size_t asset_stride = kDaysPerBatch * kVR;
+    plane.prepare(A, kLevel, kDaysPerBatch, 1, n_io, n_cols);
+    prepare_slots(asset_klls, A, kAssetKllCapacity, kAssetKllResolution);
+    lines_staging.assign(A, AssetLine{});
+    months_snap.assign(n_months, AggPdf{});
+    weekday_snap.assign(7, AggPdf{});
+    tod_snap.assign(kTodBins, AggPdf{});
+    w2_ref = W2Ref{};
+    shards.resize(n_threads);
+    for (Shard &sh : shards) {
+      sh.samples.reserve(asset_stride);
+      sh.agg_samples.reserve(asset_stride / agg_stride + 1);
+      sh.day_groups.reserve(kDaysPerBatch);
+      sh.tod_runs.reserve(kDaysPerBatch * kTodBins); // 每天最多 kTodBins 段
+      prepare_slots(sh.months, n_months, kAggKllCapacity, kAggKllResolution);
+      prepare_slots(sh.by_weekday, 7, kAggKllCapacity, kAggKllResolution);
+      prepare_slots(sh.by_tod, kTodBins, kAggKllCapacity, kAggKllResolution);
+      sh.global.clear();
+      sh.integrity.clear();
     }
+    return n_threads;
+  }
+};
 
-    {
-      TraceN("AddByAsset");
+Dist::Dist() = default;
+Dist::~Dist() = default;
+
+// ============================================================================
+// Reset
+// ============================================================================
+
+void Dist::reset_for_build(std::vector<size_t> cols, std::vector<std::string> month_keys,
+                           std::vector<uint32_t> global_ids) {
+  TraceN("DistReset");
+  assert(!cols.empty() && cols.size() <= 2 && "Dist 只接受值列 + 可选 valid 列");
+  check_axis(global_ids);
+  std::lock_guard<std::mutex> lock(mutex);
+
+  columns_ = std::move(cols);
+  months_ = std::move(month_keys);
+  const bool axis_changed = global_ids_ != global_ids;
+  global_ids_ = std::move(global_ids);
+  const size_t A = global_ids_.size(); // A 轴 = universe 子轴
+
+  // 展示字段一律不清: 旧图留住, 首批 publish 整体覆盖. universe / 区间变了 (槽位含义已变) 才重建
+  if (lines.size() != A || axis_changed)
+    lines.assign(A, AssetLine{});
+  init_lines(lines, global_ids_);
+  if (months.size() != months_.size())
+    months.assign(months_.size(), AggPdf{});
+  if (by_weekday.size() != 7)
+    by_weekday.assign(7, AggPdf{});
+  if (by_tod.size() != kTodBins)
+    by_tod.assign(kTodBins, AggPdf{});
+  if (!rt_)
+    rt_ = std::make_unique<Runtime>();
+
+  agg_stride.store(1, std::memory_order_relaxed);
+  begin_build();
+}
+
+// ============================================================================
+// Build (分批流式: 每批 IO → 扫描 → 归约 → 发布, 首帧与总区间长度无关)
+// ============================================================================
+
+bool Dist::build(FeatureRead &reader, const std::atomic<bool> &cancel) {
+  TraceN("DistBuild");
+  assert(rt_ && "reset_for_build 先于 build");
+  Runtime &rt = *rt_;
+  const size_t A = lines.size(); // universe 子轴大小 (扫描/抽样预算/分母全按它)
+  const size_t VR = kVR;
+  assert(level_valid_rows(kLevel) == VR);
+  assert(A > 0 && A == global_ids_.size() && "reset_for_build 先于 build");
+  const size_t n_cols = columns_.size();
+  const bool has_valid = (n_cols > 1);
+  const size_t n_months = months_.size();
+
+  // 预计算: 分钟 → 日内桶 (L1)
+  std::array<uint8_t, kVR> tod_lut{};
+  for (size_t t = 0; t < VR; ++t)
+    tod_lut[t] = static_cast<uint8_t>(tod_bin_of(t));
+
+  // ==========================================================================
+  // 日期枚举 + 自适应日抽样: 抽样天表 = 日期 → (星期, 月下标)
+  // ==========================================================================
+  DateList all = enumerate_dates(reader, months_);
+  if (all.dates.empty())
+    return true;
+
+  // 日抽样: 总样本预算 (分批后平面只存一批, 内存不再约束天数; 预算只是总时长旋钮)
+  size_t stride = (all.dates.size() * A * VR + kMaxTotalSamples - 1) / kMaxTotalSamples;
+  if (stride % 5 == 0)
+    ++stride; // 与交易周互质, 避免星期偏置
+
+  std::vector<std::string> dates;
+  std::vector<uint8_t> weekdays;
+  std::vector<uint16_t> day_month;
+  for (size_t i = 0; i < all.dates.size(); i += stride) {
+    weekdays.push_back(static_cast<uint8_t>(misc::weekday_of(all.dates[i])));
+    day_month.push_back(all.month[i]);
+    dates.push_back(std::move(all.dates[i]));
+  }
+  const size_t n_sel = dates.size();
+  total.store(n_sel, std::memory_order_release);
+
+  // 聚合槽抽样 stride: 按总格子数 (有效样本的上界) 折到 kAggTargetSamples 量级.
+  // 区间小 → stride=1, 全量进聚合槽, 小数据集下不会被抽到低于 kMinSamples.
+  size_t agg_stride = std::max<size_t>(1, (n_sel * A * VR) / kAggTargetSamples);
+  while (agg_stride > 1 && VR % agg_stride == 0)
+    ++agg_stride; // 与日内分钟数互质: 整除会让每天固定落在同一批分钟上, 扭曲日内分布
+  this->agg_stride.store(agg_stride, std::memory_order_release);
+
+  const size_t n_threads = rt.prepare(A, n_months, n_cols, agg_stride);
+  const size_t n_io = std::min(n_threads, kDaysPerBatch);
+  rt.lines_staging = lines; // asset / draw 标记随之带过去
+
+  // ==========================================================================
+  // 批循环: 一波常驻线程, 每批三道栅栏 (IO 完成 → 扫描完成 → 归约完成).
+  // 批末发布走归约栅栏的 completion (标准保证在所有线程到齐后、解除阻塞前
+  // 由单线程执行 → stop/进度/抢任务原子对所有线程一致可见)
+  // ==========================================================================
+  std::atomic<size_t> next_day{0};
+  std::atomic<size_t> next_block{0};
+  bool stop = false;
+  size_t pub_begin = 0;               // completion 私有推进 (每批恰好执行一次, 串行)
+  Runtime::Shard &acc = rt.shards[0]; // 归约终点 = 全程累加器
+
+  auto publish = [&]() noexcept {
+    TraceN("Publish");
+    next_day.store(0, std::memory_order_relaxed);
+    next_block.store(0, std::memory_order_relaxed);
+    if (cancel.load(std::memory_order_relaxed)) {
+      stop = true; // 半批不发布
+      return;
+    }
+    const size_t bd = std::min(kDaysPerBatch, n_sel - pub_begin);
+    acc.integrity.n_nan += rt.plane.take_nan_seen();
+
+    // 下一批的 W2 参考 = 本批后的全局分位 (滞后一批, 逐批收敛)
+    const bool had_ref = rt.w2_ref.valid;
+    rt.w2_ref = W2Ref{};
+    if (acc.global.totalCount() >= kMinSamples) {
+      const auto icdf = acc.global.exportICDF();
+      for (int d = 0; d < kW2Deciles; ++d)
+        rt.w2_ref.q[d] = quantile_at(icdf, 0.05 * (d + 1));
+      rt.w2_ref.mean = static_cast<float>(acc.global.mean());
+      rt.w2_ref.valid = true;
+    }
+    // 首个有参考的批: 本批扫描时还没参考 (w2 全 -1), 用刚建好的参考就地补算一次,
+    // 否则单批区间 (天数 ≤ kDaysPerBatch) 永远没有散点. 一次性 A 次 exportICDF, 后续批走滞后路径
+    if (!had_ref && rt.w2_ref.valid) {
+      TraceN("W2Backfill");
       for (size_t a = 0; a < A; ++a) {
-        if (!asset_samples[a].empty()) {
-          TraceN("AddAsset");
-          mc.by_asset[a].addBatch(asset_samples[a]);
-        }
+        AssetLine &ln = rt.lines_staging[a];
+        if (ln.n_pts > 0)
+          ln.w2 = compute_w2(rt.asset_klls[a].exportICDF(), ln.mean, rt.w2_ref);
       }
     }
-
+    // 聚合槽成品 (锁外导出)
+    fill_slots(rt.months_snap, acc.months);
+    fill_slots(rt.weekday_snap, acc.by_weekday);
+    fill_slots(rt.tod_snap, acc.by_tod);
+    AggPdf global_snap;
+    global_snap.fill(acc.global, kMinAggSamples);
     {
-      TraceN("AddByHour");
-      for (size_t h = 0; h < 24; ++h) {
-        if (!hour_samples[h].empty()) {
-          TraceN("AddHour");
-          mc.by_hour[h].addBatch(hour_samples[h]);
-        }
-      }
+      std::lock_guard<std::mutex> lock(mutex); // 短锁: 整体换新, 中间没有空态
+      lines.swap(rt.lines_staging);
+      months.swap(rt.months_snap);
+      by_weekday.swap(rt.weekday_snap);
+      by_tod.swap(rt.tod_snap);
+      global = global_snap;
+      integrity = acc.integrity;
     }
+    publish_progress(bd);
+    pub_begin += kDaysPerBatch;
+  };
 
-    {
-      TraceN("AddByWeekday");
-      for (size_t wd = 0; wd < 7; ++wd) {
-        if (!weekday_samples[wd].empty()) {
-          TraceN("AddWeekday");
-          mc.by_weekday[wd].addBatch(weekday_samples[wd]);
+  std::barrier io_done(static_cast<ptrdiff_t>(n_threads));
+  std::barrier scan_done(static_cast<ptrdiff_t>(n_threads));
+  std::barrier reduce_step(static_cast<ptrdiff_t>(n_threads));
+  std::barrier reduce_done(static_cast<ptrdiff_t>(n_threads), publish);
+
+  auto worker = [&](size_t tid) {
+    Runtime::Shard &sh = rt.shards[tid];
+    for (size_t b0 = 0; b0 < n_sel && !stop; b0 += kDaysPerBatch) {
+      const size_t bd = std::min(kDaysPerBatch, n_sel - b0);
+
+      // ------------------------------------------------------------------
+      // Phase IO: 抢单天载入 → 转置进批平面 (天与天写不同段, 无重叠; 门控/NaN 分账在 plane 内)
+      // L1 门控只有 DATA 语义 (_meta 非 0; 编码见 Meta.hpp)
+      // ------------------------------------------------------------------
+      if (tid < n_io) {
+        for (;;) {
+          const size_t j = next_day.fetch_add(1, std::memory_order_relaxed);
+          if (j >= bd || cancel.load(std::memory_order_relaxed))
+            break;
+          rt.plane.load_day(reader, dates[b0 + j], columns_, has_valid, L2::ValidType::DATA, j, tid);
         }
       }
+      io_done.arrive_and_wait();
+
+      // ------------------------------------------------------------------
+      // Phase 扫描: 抢 kAssetBlock 个资产一块 (a = 子轴下标), 全在锁外, 聚合进私有 shard
+      // ------------------------------------------------------------------
+      for (;;) {
+        const size_t k0 = next_block.fetch_add(kAssetBlock, std::memory_order_relaxed);
+        if (k0 >= A || cancel.load(std::memory_order_relaxed))
+          break;
+        const size_t k1 = std::min(k0 + kAssetBlock, A);
+        TraceN("ScanBlock");
+
+        for (size_t a = k0; a < k1; ++a) {
+          sh.samples.clear();
+          sh.agg_samples.clear();
+          sh.day_groups.clear();
+          sh.tod_runs.clear();
+
+          int cur_bin = -1;       // 日内桶 run 跨天延续 (同桶连续样本即一段)
+          uint32_t run_begin = 0; // 索引 agg_samples
+          size_t agg_tick = 0;
+
+          for (size_t i = 0; i < bd; ++i) {
+            const feature_storage_t *p = rt.plane.series(0, a, i);
+            const uint32_t day_begin = static_cast<uint32_t>(sh.agg_samples.size());
+
+            for (size_t t = 0; t < VR; ++t) {
+              const float v = static_cast<float>(p[t]);
+              if (v != v) // 哨兵: valid 不过 或 真 NaN (已在 Phase IO 分账)
+                continue;
+              if (std::isinf(v)) {
+                ++(v > 0.0f ? sh.integrity.n_pos_inf : sh.integrity.n_neg_inf);
+                continue;
+              }
+              sh.integrity.add_finite(v);
+              sh.samples.push_back(v); // 全量 → 该资产私有 sketch
+
+              if (++agg_tick < agg_stride) // 聚合槽只吃 stride 抽样
+                continue;
+              agg_tick = 0;
+              const int b = tod_lut[t];
+              if (b != cur_bin) {
+                if (cur_bin >= 0)
+                  sh.tod_runs.push_back({run_begin, static_cast<uint32_t>(sh.agg_samples.size()),
+                                         static_cast<uint8_t>(cur_bin)});
+                cur_bin = b;
+                run_begin = static_cast<uint32_t>(sh.agg_samples.size());
+              }
+              sh.agg_samples.push_back(v);
+            }
+
+            if (sh.agg_samples.size() > day_begin)
+              sh.day_groups.push_back({day_begin, static_cast<uint32_t>(sh.agg_samples.size()),
+                                       day_month[b0 + i], weekdays[b0 + i]});
+          }
+          if (cur_bin >= 0)
+            sh.tod_runs.push_back({run_begin, static_cast<uint32_t>(sh.agg_samples.size()),
+                                   static_cast<uint8_t>(cur_bin)});
+
+          sh.integrity.n_total += bd * VR;
+
+          // 聚合槽: 私有副本吃切片 (零拷贝)
+          if (!sh.agg_samples.empty()) {
+            const float *s = sh.agg_samples.data();
+            sh.global.addBatch(s, sh.agg_samples.size());
+            for (const auto &g : sh.day_groups) {
+              sh.months[g.month].addBatch(s + g.begin, g.end - g.begin);
+              sh.by_weekday[g.weekday].addBatch(s + g.begin, g.end - g.begin);
+            }
+            for (const auto &r : sh.tod_runs)
+              sh.by_tod[r.bin].addBatch(s + r.begin, r.end - r.begin);
+          }
+
+          // 每资产: 累积 sketch + 导出整条线到 staging (槽位 == 资产下标).
+          // asset_klls/lines_staging 是 worker 私有且每资产单线程 → 全程无锁
+          KLLcache &kll = rt.asset_klls[a];
+          if (!sh.samples.empty())
+            kll.addBatch(sh.samples.data(), sh.samples.size());
+          AssetLine &ln = rt.lines_staging[a];
+          ln.fill(kll, kMinAssetSamples);
+          ln.w2 = (ln.n_pts > 0 && rt.w2_ref.valid) ? compute_w2(kll.exportICDF(), ln.mean, rt.w2_ref) : -1.0f;
+        }
+      }
+      scan_done.arrive_and_wait();
+
+      // ------------------------------------------------------------------
+      // Phase 归约: shard 两两并行归约到 shard 0 (log2 步, 每步一道栅栏), 全程锁外.
+      // 归约后 shard 0 = 全程累加器 (不清), 其余清零供下批
+      // ------------------------------------------------------------------
+      for (size_t step = 1; step < n_threads; step <<= 1) {
+        if ((tid & (2 * step - 1)) == 0 && tid + step < n_threads) {
+          TraceN("Reduce");
+          Runtime::Shard &src = rt.shards[tid + step];
+          sh.merge_from(src);
+          src.clear_agg();
+        }
+        reduce_step.arrive_and_wait();
+      }
+      reduce_done.arrive_and_wait(); // → publish() (单线程), 重置抢任务原子供下批
     }
+  };
+
+  {
+    std::vector<std::thread> threads;
+    threads.reserve(n_threads);
+    for (size_t t = 0; t < n_threads; ++t)
+      threads.emplace_back(worker, t);
+    for (auto &th : threads)
+      th.join();
   }
 
-  mc.valid = true;
+  return !cancel.load(std::memory_order_relaxed);
 }
 
 // ============================================================================
-// Build All Months (Parallel)
+// Clear
 // ============================================================================
 
-void Dist::build_all(const std::vector<std::string> &months,
-                     const std::string &features_dir, const Feature &feature,
-                     const Asset &asset,
-                     std::function<void(std::function<void()>)> submit) {
-  compute.reset();
-  compute.status = Compute::Status::Building;
-  compute.total = months.size();
-
-  // Initialize cache
-  cache.clear();
-  cache.resize(months.size());
-  for (size_t i = 0; i < months.size(); ++i) {
-    cache[i].month = months[i];
-  }
-
-  // Initialize feature cache (metadata only, days added in build_month)
-  feature_cache.clear();
-  feature_cache.level = feature.selection.selected_level;
-  feature_cache.feature_idx = feature.selection.primary_feature_idx;
-  feature_cache.n_assets = asset.items.size();
-
-  // Dispatch tasks
-  for (size_t i = 0; i < months.size(); ++i) {
-    submit([this, i, &features_dir, &feature, &asset]() {
-      build_month(i, features_dir, feature, asset);
-      compute.done.fetch_add(1);
-    });
-  }
-}
-
-// ============================================================================
-// Query
-// ============================================================================
-
-void Dist::query(Input::GroupBy group_by) {
-  const size_t min_samples = kMinSamples;
-  result.clear();
-  result.integrity.clear();
-
-  if (cache.empty()) {
-    result.valid = true;
-    return;
-  }
-
-  // Aggregate integrity
-  for (const auto &mc : cache) {
-    result.integrity.add(mc.integrity);
-  }
-
-  switch (group_by) {
-  case Input::GroupBy::MONTH: {
-    // Each month as a bin - pointers directly to cache (already persistent)
-    for (const auto &mc : cache) {
-      if (mc.total.count() >= min_samples) {
-        result.bins.emplace_back();
-        result.bins.back().key = mc.month;
-        result.bins.back().extract_from(mc.total);
-      }
-    }
-    break;
-  }
-
-  case Input::GroupBy::WEEKDAY: {
-    // Use pre-computed global_by_weekday
-    const char *wd_names[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-    for (size_t wd = 0; wd < global_by_weekday.size() && wd < 7; ++wd) {
-      if (global_by_weekday[wd].count() >= min_samples) {
-        result.bins.emplace_back();
-        result.bins.back().key = std::string("weekday_") + wd_names[wd];
-        result.bins.back().extract_from(global_by_weekday[wd]);
-      }
-    }
-    break;
-  }
-
-  case Input::GroupBy::HOUR: {
-    // Use pre-computed global_by_hour
-    for (size_t h = 0; h < global_by_hour.size() && h < 24; ++h) {
-      if (global_by_hour[h].count() >= min_samples) {
-        result.bins.emplace_back();
-        result.bins.back().key = "hour_" + std::to_string(h);
-        result.bins.back().extract_from(global_by_hour[h]);
-      }
-    }
-    break;
-  }
-
-  case Input::GroupBy::ASSETS: {
-    // Per-asset statistics from global aggregation
-    for (size_t a = 0; a < global_by_asset.size(); ++a) {
-      if (global_by_asset[a].count() >= min_samples) {
-        result.bins.emplace_back();
-        result.bins.back().key = "asset_" + std::to_string(a);
-        result.bins.back().extract_from(global_by_asset[a]);
-      }
-    }
-    break;
-  }
-  }
-
-  result.valid = true;
-}
-
-// ============================================================================
-// Finalize (after build_all completes)
-// ============================================================================
-
-void Dist::finalize() {
-  if (cache.empty())
-    return;
-
-  // 1. Build global hour/weekday aggregations
-  {
-    global_by_hour.clear();
-    global_by_hour.reserve(24);
-    for (size_t h = 0; h < 24; ++h) {
-      global_by_hour.emplace_back(KLL_CAPACITY);
-    }
-
-    global_by_weekday.clear();
-    global_by_weekday.reserve(7);
-    for (size_t wd = 0; wd < 7; ++wd) {
-      global_by_weekday.emplace_back(KLL_CAPACITY);
-    }
-
-    for (const auto &mc : cache) {
-      if (!mc.valid)
-        continue;
-
-      for (size_t h = 0; h < mc.by_hour.size() && h < 24; ++h) {
-        if (mc.by_hour[h].count() > 0) {
-          global_by_hour[h].merge(mc.by_hour[h]);
-        }
-      }
-
-      for (size_t wd = 0; wd < mc.by_weekday.size() && wd < 7; ++wd) {
-        if (mc.by_weekday[wd].count() > 0) {
-          global_by_weekday[wd].merge(mc.by_weekday[wd]);
-        }
-      }
-    }
-  }
-
-  // 2. Build global asset aggregations
-  const size_t n_assets = cache[0].n_assets;
-  {
-    global_by_asset.clear();
-    global_by_asset.reserve(n_assets);
-    for (size_t a = 0; a < n_assets; ++a) {
-      global_by_asset.emplace_back(KLL_CAPACITY);
-    }
-
-    for (const auto &mc : cache) {
-      if (!mc.valid)
-        continue;
-      for (size_t a = 0; a < mc.by_asset.size() && a < n_assets; ++a) {
-        if (mc.by_asset[a].count() > 0) {
-          global_by_asset[a].merge(mc.by_asset[a]);
-        }
-      }
-    }
-  }
-
-  // 3. Build global_total (merge weekday KLLs - only 7 to merge)
-  {
-    global_total.clear();
-    for (const auto &kll : global_by_weekday) {
-      if (kll.count() > 0) {
-        global_total.merge(kll);
-      }
-    }
-  }
-
-  // 4. Build stability visualization (only assets with count >= 1000)
-  {
-    stability.clear();
-    constexpr size_t MIN_ASSET_SAMPLES = 100;
-
-    // Collect valid asset indices
-    std::vector<size_t> valid_idx;
-    for (size_t a = 0; a < n_assets; ++a) {
-      if (global_by_asset[a].count() >= MIN_ASSET_SAMPLES) {
-        valid_idx.push_back(a);
-      }
-    }
-
-    const size_t n_valid = valid_idx.size();
-    if (global_total.count() > kMinSamples && n_valid > 1) {
-      constexpr int N_PERCENTILES = 19;
-      std::array<double, N_PERCENTILES> percentiles;
-      for (int i = 0; i < N_PERCENTILES; ++i) {
-        percentiles[i] = 0.05 * (i + 1); // 5%, 10%, ..., 95%
-      }
-
-      // Global median for W₁ alignment
-      float global_median = static_cast<float>(global_total.quantile(0.5));
-
-      // ======================================================================
-      // X-axis: W₂ distance (ICDF + mean alignment)
-      // ======================================================================
-      std::vector<float> scores_w2(n_valid);
-      for (size_t i = 0; i < n_valid; ++i) {
-        size_t a = valid_idx[i];
-
-        // Mean alignment (optimal for W₂)
-        float mean_shift = static_cast<float>(
-          global_by_asset[a].mean() - global_total.mean()
-        );
-
-        // Compute W₂ distance on ICDF
-        float sum_sq = 0.0f;
-        for (int d = 0; d < N_PERCENTILES; ++d) {
-          float Q_i = static_cast<float>(global_by_asset[a].quantile(percentiles[d]));
-          float Q_g = static_cast<float>(global_total.quantile(percentiles[d]));
-          float diff = (Q_i - mean_shift) - Q_g;
-          sum_sq += diff * diff;
-        }
-        scores_w2[i] = std::sqrt(sum_sq / N_PERCENTILES);
-      }
-
-      // Normalize to [0,1] (distance is non-negative)
-      float M = *std::max_element(scores_w2.begin(), scores_w2.end());
-      if (M < 1e-9f) M = 1.0f;
-
-      stability.asset_idx = valid_idx;
-      stability.score_min = 0.0f; // W₂ distance is non-negative
-      stability.score_max = M;
-      stability.x_norm.resize(n_valid);
-      for (size_t i = 0; i < n_valid; ++i) {
-        stability.x_norm[i] = scores_w2[i] / M;
-      }
-
-      // ======================================================================
-      // Color: W₁ offset vector (ICDF + median alignment) for clustering
-      // ======================================================================
-      std::vector<std::vector<float>> offsets(N_PERCENTILES);
-      for (int d = 0; d < N_PERCENTILES; ++d) {
-        offsets[d].resize(n_valid);
-      }
-
-      for (size_t i = 0; i < n_valid; ++i) {
-        size_t a = valid_idx[i];
-
-        // Median alignment (robust for W₁)
-        float asset_median = static_cast<float>(global_by_asset[a].quantile(0.5));
-        float median_shift = asset_median - global_median;
-
-        // Compute W₁ offset components on ICDF
-        for (int d = 0; d < N_PERCENTILES; ++d) {
-          float Q_i = static_cast<float>(global_by_asset[a].quantile(percentiles[d]));
-          float Q_g = static_cast<float>(global_total.quantile(percentiles[d]));
-          offsets[d][i] = (Q_i - median_shift) - Q_g;
-        }
-      }
-
-      // Ward clustering (uses L1 distance internally)
-      std::vector<int> leaf_order = ward_leaf_order(offsets);
-
-      // leaf_order[pos] = index in valid array, map to color
-      stability.color_t.resize(n_valid);
-      for (size_t pos = 0; pos < n_valid; ++pos) {
-        int idx = leaf_order[pos];
-        stability.color_t[idx] = static_cast<float>(pos) / (n_valid - 1);
-      }
-
-      stability.valid = true;
-    }
-  }
-
-  // 5. Build feature cache index
-  feature_cache.build_index();
-
-  // 6. Query with MONTH grouping (default)
-  query(Input::GroupBy::MONTH);
+void Dist::clear() {
+  std::lock_guard<std::mutex> lock(mutex);
+  // 必须 move 赋空容器: `= {}` 走 initializer_list 重载, 只清元素不还内存
+  months = std::vector<AggPdf>{};
+  by_weekday = std::vector<AggPdf>{};
+  by_tod = std::vector<AggPdf>{};
+  global = AggPdf{};
+  lines = std::vector<AssetLine>{};
+  integrity.clear();
+  rt_.reset(); // worker 已 join, 整体释放
+  columns_.clear();
+  months_.clear();
+  global_ids_ = std::vector<uint32_t>{};
+  agg_stride.store(1, std::memory_order_relaxed);
+  reset_idle();
 }

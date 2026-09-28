@@ -1,19 +1,21 @@
 // Compute Service Implementation
 #include "gui/task_features/services/ComputeService.hpp"
 #include "features/Backend/FeatureStore.hpp"
+#include "features/Operator/TS/Label/LabelReturn.hpp"
 #include "misc/affinity.hpp"
 #include "misc/logging.hpp"
 #include "shared/AssetAxis.hpp"
 #include "shared/SharedData.hpp"
-#include "worker/crosssectional_worker.hpp"
-#include "worker/io_worker.hpp"
-#include "worker/sequential_worker.hpp"
+#include "worker/feature_workers.hpp"
 
 #include <algorithm>
+#include <cassert>
 #include <filesystem>
 #include <iostream>
 
 namespace GUI::Features {
+
+static_assert(ComputeConfig::kMinPoolSlots == static_cast<int>(LabelReturn::MIN_POOL_SLOTS), "ComputeConfig::kMinPoolSlots 与 LabelReturn::MIN_POOL_SLOTS 不符");
 
 ComputeService::ComputeService(SharedData &data)
     : data_(data) {}
@@ -24,18 +26,21 @@ ComputeService::~ComputeService() {
   }
 }
 
-void ComputeService::start_compute(int num_workers) {
-  if (status_ == ComputeStatus::Running)
+void ComputeService::start_compute(ComputeConfig config) {
+  if (status_.load(std::memory_order_relaxed) == ComputeStatus::Running)
     return;
+  assert(config.pool_slots >= ComputeConfig::kMinPoolSlots && "pool slots 低于 LabelReturn::MIN_POOL_SLOTS (T+N 标签悬挂日 + 1), 会死锁");
+  assert(config.adopt_pct >= 0 && config.adopt_pct <= 100 && "adopt pct must be in [0, 100]");
 
-  status_ = ComputeStatus::Running;
+  status_.store(ComputeStatus::Running, std::memory_order_relaxed);
   cancel_flag_.store(false);
-  num_workers_ = num_workers;
+  config_ = config;
+  layout_ = StageLayout::make(static_cast<int>(misc::Affinity::core_count()), config_.prefetch_share_io);
   start_time_ = std::chrono::steady_clock::now();
 
-  // Enable High Performance Mode: GUI sleeps, all CPU for computation
+  // Enable High Performance Mode: GUI low-refresh, compute owns cores
   data_.EnableHighPerformanceMode();
-  std::cout << "[High Performance Mode] Enabled - GUI thread sleeping\n"
+  std::cout << "[High Performance Mode] Enabled - GUI low-refresh\n"
             << std::endl;
 
   // Launch compute in background thread
@@ -48,66 +53,87 @@ void ComputeService::start_compute(int num_workers) {
     backtest_start.erase(std::remove(backtest_start.begin(), backtest_start.end(), '-'), backtest_start.end());
     backtest_end.erase(std::remove(backtest_end.begin(), backtest_end.end(), '-'), backtest_end.end());
 
-    // Filter all_dates to backtest period
+    // 计算日期轴以交易日历为准: binary/archive 缺日也要落一份默认张量.
     std::vector<std::string> backtest_dates;
-    for (const auto &date : data_.asset.all_dates) {
+    backtest_dates.reserve(data_.asset.backtest.required_dates.size());
+    for (const auto &date : data_.asset.backtest.required_dates) {
       if (date >= backtest_start && date <= backtest_end) {
         backtest_dates.push_back(date);
       }
     }
+    assert(!backtest_dates.empty() && "回测区间内无交易日, 不应触发特征计算");
+
+    // 核布局: 预取 → TS → CS → IO 四个 stage, 全部 pin 死 (见 StageLayout)
+    const StageLayout &L = layout_;
+    const std::string stage_summary = L.summary();
 
     std::cout << "\n=== Phase 2: Feature Computation ===\n"
-              << "Workers: " << num_workers_ << " | Assets: " << data_.asset.items.size()
+              << stage_summary << "\n"
+              << "Assets: " << data_.asset.items.size()
+              << " | Pool slots: " << config_.pool_slots
+              << " | Adopt pct: " << config_.adopt_pct << "%"
               << " | Backtest dates: " << backtest_dates.size()
               << " (" << backtest_start << " - " << backtest_end << ")\n"
               << std::endl;
 
-    // Analysis phase: (N-2) TS workers + 1 CS worker + 1 Flush IO worker = N total workers
-    const unsigned int num_ts_workers = num_workers_ - 2;
-    const unsigned int cs_worker_core = num_workers_ - 2; // Second-to-last core for CS
-    const unsigned int io_worker_core = num_workers_ - 1; // Last core for Flush IO
-    const size_t num_assets = data_.asset.items.size();
+    const unsigned int num_ts_workers = static_cast<unsigned int>(L.num_ts);
     const size_t total_dates = backtest_dates.size();
 
-    // Load balancing: 按回测区间内的逐笔条数给资产排序.
+    // universe 子轴 = 特征管线的 A 轴 (见 AssetAxis.hpp 的 UniverseAxis):
+    // 张量/调度/落盘全按子轴大小, 需要 items/码表时经 global_ids 映射.
+    // 子轴推导与 Dist/Transform/OrderFlow 读端同一函数 (universe_axis), 永远一致.
+    const UniverseAxis uni = universe_axis(data_.config, data_.asset.items.size());
+    const size_t num_assets = uni.size();
+    std::cout << "Universe: " << data_.config.universe << " → " << num_assets
+              << " / " << data_.asset.items.size() << " assets\n"
+              << std::endl;
+
+    // Load balancing (初始形态): 按回测区间内的逐笔条数降序 + 轮询分配 ——
+    // 标的数每核严格均匀 (±1), 权重也近似均衡. 贪心 LPT 会把大量小标的堆到
+    // 少数核上 (标的数悬殊), 而每日固定开销 (decode 头/begin_day/分钟网格)
+    // 随标的数走, 反而更歪. 运行期差距由 worker 间的处置权转移收敛
+    // (见 sequential_worker 的 try_adopt), 这里只求起点均衡.
     //
     // 条数是扫描时随文件头一并读好的 (见 Asset::coro_scan_binary_database),
     // 这里直接累加, 不必再碰文件系统.
-    std::vector<std::pair<size_t, size_t>> asset_workloads; // (asset_id, weight)
-    asset_workloads.reserve(data_.asset.items.size());
+    std::vector<std::pair<size_t, size_t>> asset_workloads; // (sub, weight)
+    asset_workloads.reserve(num_assets);
 
-    for (size_t i = 0; i < data_.asset.items.size(); ++i) {
-      const AssetItem &item = data_.asset.items[i];
+    // 回测日期 → 日期轴下标, 只查一次 (内层 资产 × 日期 是百万量级)
+    std::vector<size_t> backtest_didx(backtest_dates.size());
+    for (size_t d = 0; d < backtest_dates.size(); ++d)
+      backtest_didx[d] = data_.asset.date_idx(backtest_dates[d]);
+
+    for (size_t sub = 0; sub < num_assets; ++sub) {
+      const AssetItem &item = data_.asset.items[uni.global(sub)];
 
       size_t weight = 0;
-      for (const auto &date : backtest_dates) {
-        auto it = item.date_info.find(date);
-        if (it != item.date_info.end())
-          weight += it->second.order_count;
-      }
+      for (const size_t didx : backtest_didx)
+        weight += item.date_at(didx).order_count;
 
-      asset_workloads.push_back({i, weight});
+      asset_workloads.push_back({sub, weight});
     }
 
     std::sort(asset_workloads.begin(), asset_workloads.end(),
               [](const auto &a, const auto &b) { return a.second > b.second; });
 
-    // Greedy assignment: each asset goes to TS worker with minimum current load
-    std::vector<size_t> worker_loads(num_ts_workers, 0);
-
-    for (const auto &[asset_id, weight] : asset_workloads) {
-      size_t min_worker = std::min_element(worker_loads.begin(), worker_loads.end()) - worker_loads.begin();
-      data_.asset.items[asset_id].assigned_worker_id = min_worker;
-      worker_loads[min_worker] += weight;
+    // Round-robin assignment: 降序轮询, 第 k 重的标的给 worker k % N
+    ts_schedule_ = std::make_unique<TsSchedule>(num_assets, num_ts_workers);
+    ts_schedule_->adopt_pct = static_cast<uint64_t>(config_.adopt_pct);
+    ts_schedule_->global_ids = uni.ids;
+    for (size_t k = 0; k < asset_workloads.size(); ++k) {
+      const auto &[sub, weight] = asset_workloads[k];
+      ts_schedule_->owner[sub].store(static_cast<int32_t>(k % num_ts_workers), std::memory_order_relaxed);
+      ts_schedule_->weight[sub] = weight;
     }
 
-    // Phase 2 前置: 日频 PIT 基本面预计算 (估值分母/因子/filter), worker 只读
+    // Phase 2 前置: 日频 PIT 基本面数据源 (网格切片 + 事件链), Fund 算子在
+    // worker 内逐日推进; worker 只读. 只 build 子轴码表 —— 池大小随 universe 缩.
     {
       std::vector<std::string> axis_codes(num_assets);
-      for (size_t i = 0; i < num_assets; ++i) {
-        axis_codes[i] = asset_axis().code(i);
-      }
-      data_.fundamental_daily.build(axis_codes, backtest_dates);
+      for (size_t sub = 0; sub < num_assets; ++sub)
+        axis_codes[sub] = asset_axis().code(uni.global(sub));
+      data_.fund_pool.build(axis_codes, backtest_dates);
     }
 
     // Temporarily replace all_dates with backtest_dates for workers
@@ -115,11 +141,18 @@ void ComputeService::start_compute(int num_workers) {
     std::vector<std::string> original_dates = std::move(data_.asset.all_dates);
     data_.asset.all_dates = backtest_dates;
 
+    // 回测全量重算: 显式清本 universe 的特征库 (清库是调用方的决定, 不是
+    // store 构造的副作用; 别的 universe 的库不碰 —— 按目录分片, 见 Config)
+    const std::string feature_dir = data_.config.FeatureUniverseDir();
+    if (std::filesystem::exists(feature_dir)) {
+      std::filesystem::remove_all(feature_dir);
+    }
+
     // Initialize global feature store
     feature_store_ = std::make_unique<GlobalFeatureStore>(
-        num_assets, num_ts_workers, asset_axis().hash_at(num_assets),
-        data_.config.feature_dir,
-        static_cast<int>(cs_worker_core), static_cast<int>(io_worker_core));
+        num_assets, num_ts_workers, uni.hash,
+        feature_dir, static_cast<size_t>(config_.pool_slots));
+    assert(feature_store_->query_slots() >= LabelReturn::MIN_POOL_SLOTS && "内存上限把池砍到 LabelReturn::MIN_POOL_SLOTS 之下, 会死锁");
 
     // Clean up directories before compute
     namespace fs = std::filesystem;
@@ -137,71 +170,88 @@ void ComputeService::start_compute(int num_workers) {
     // Initialize logger for all workers (shared log file)
     Logger::init(data_.config.log_dir);
 
-    // Launch workers: IO + TS[] + CS
-    progress_ = std::make_shared<misc::ParallelProgress>(num_workers_);
+    // Launch workers: 统一 launch(core, fn) —— pin 到 core, worker_id = core.
+    // 四角色同签名 (WorkerCtx, 见 feature_workers.hpp), 调度面 sched 随 ctx
+    // 带入, 只有 TS 用. 进度 = 仪表盘自行采样 store/sched/stats (拉取式).
+    stats_ = std::make_unique<ComputeStats>(static_cast<size_t>(L.num_ts));
+    progress_ = std::make_unique<FeatureProgress>(*feature_store_, *ts_schedule_, *stats_, data_.asset.all_dates);
     workers_.clear();
-    workers_.reserve(num_workers_);
+    workers_.reserve(static_cast<size_t>(L.total_threads()));
 
-    // IO worker (core N-1, last core)
-    workers_.push_back(std::async(std::launch::async, [this, io_worker_core, total_dates]() {
-      if (misc::Affinity::supported()) {
-        misc::Affinity::pin_to_core(io_worker_core);
+    using WorkerFn = void (*)(WorkerCtx);
+    auto worker_fn = [](ComputeStage stage) -> WorkerFn {
+      switch (stage) {
+      case ComputeStage::Prefetch:
+        return prefetch_worker;
+      case ComputeStage::TS:
+        return sequential_worker;
+      case ComputeStage::CS:
+        return crosssectional_worker;
+      case ComputeStage::IO:
+        return io_worker;
       }
-      io_worker(static_cast<int>(io_worker_core), *feature_store_, progress_->get_handle(static_cast<int>(io_worker_core)), total_dates);
-    }));
+      assert(false && "unknown compute stage");
+      return nullptr;
+    };
 
-    // TS workers (cores 0 to N-3)
-    for (unsigned int i = 0; i < num_ts_workers; ++i) {
-      workers_.push_back(std::async(std::launch::async, [this, i]() {
+    auto launch = [this](int core, WorkerFn fn) {
+      workers_.push_back(std::async(std::launch::async, [this, core, fn]() {
         if (misc::Affinity::supported()) {
-          misc::Affinity::pin_to_core(i);
+          misc::Affinity::pin_to_core(static_cast<unsigned int>(core));
         }
-        sequential_worker(static_cast<int>(i), data_, *feature_store_, progress_->get_handle(static_cast<int>(i)));
+        fn({core, data_, *feature_store_, *ts_schedule_, cancel_flag_, *stats_});
       }));
-    }
+    };
 
-    // CS worker (core N-2, second-to-last core)
-    workers_.push_back(std::async(std::launch::async, [this, cs_worker_core]() {
-      if (misc::Affinity::supported()) {
-        misc::Affinity::pin_to_core(cs_worker_core);
-      }
-      crosssectional_worker(static_cast<int>(cs_worker_core), data_, *feature_store_, progress_->get_handle(static_cast<int>(cs_worker_core)));
-    }));
+    for (const StageLayout::Stage &s : L.stages())
+      for (int i = 0; i < s.threads; ++i)
+        launch(s.first_core + i, worker_fn(s.kind));
 
     // Wait for completion
     for (auto &worker : workers_)
       worker.wait();
+    // 仪表盘引用 store/sched/all_dates, 必须先于它们的复原/析构停掉
     progress_->stop();
+    progress_.reset();
+    stats_.reset();
     workers_.clear();
 
     // Restore original all_dates
     data_.asset.all_dates = std::move(original_dates);
 
-    // Cleanup feature store
+    // Cleanup feature store + TS 调度面 (cores 随之析构)
     feature_store_.reset();
+    ts_schedule_.reset();
 
     // Finalize
-    status_ = cancel_flag_.load() ? ComputeStatus::Cancelled : ComputeStatus::Completed;
+    const ComputeStatus final_status = cancel_flag_.load(std::memory_order_relaxed) ? ComputeStatus::Cancelled : ComputeStatus::Completed;
+    status_.store(final_status, std::memory_order_relaxed);
 
     std::cout << "\n=== Feature Computation "
-              << (status_ == ComputeStatus::Completed ? "Complete" : "Cancelled") << " ===\n"
+              << (final_status == ComputeStatus::Completed ? "Complete" : "Cancelled") << " ===\n"
               << "Processed: " << total_dates << " dates\n"
               << std::endl;
 
     // Disable High Performance Mode: GUI resumes
     data_.DisableHighPerformanceMode();
-    std::cout << "[High Performance Mode] Disabled - GUI thread resumed\n"
+    std::cout << "[High Performance Mode] Disabled - GUI full-refresh\n"
               << std::endl;
   });
 }
 
-void ComputeService::stop_compute() {
-  if (status_ != ComputeStatus::Running) {
+void ComputeService::request_cancel() {
+  if (status_.load(std::memory_order_relaxed) != ComputeStatus::Running) {
     return;
   }
 
-  cancel_flag_.store(true);
+  if (cancel_flag_.exchange(true, std::memory_order_relaxed)) {
+    return;
+  }
   std::cout << "[Compute] Cancelling..." << std::endl;
+}
+
+void ComputeService::stop_compute() {
+  request_cancel();
 
   // Wait for compute thread to finish
   if (compute_thread_.valid()) {

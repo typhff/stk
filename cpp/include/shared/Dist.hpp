@@ -1,581 +1,130 @@
 #pragma once
 
-#include "math/distribution/KLLcache.hpp"
-#include <algorithm>
+#include "features/TimeIndex.hpp"
+#include "shared/Analysis.hpp"
+
 #include <array>
-#include <atomic>
-#include <cassert>
-#include <cmath>
 #include <cstdint>
-#include <functional>
-#include <limits>
-#include <map>
-#include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
-// Forward declarations
-struct Feature;
-struct Config;
-struct Asset;
+class FeatureRead;
 
 // ============================================================================
-// Distribution Analysis Data Structure (KLL-based)
+// Distribution Analysis (KLL-based, 分批流式; 公共骨架见 shared/Analysis.hpp)
 // ============================================================================
-// Per-month KLL caches with Welford moments
-// Thread pool: one thread per month
+// 天是流式维度: 每批 kDaysPerBatch 个抽样天, 批内扫全部资产, 全部视图逐批收敛.
+// 首帧 = 第一批的 IO + 扫描 (几十 ms), 与总区间长度无关 —— 列存按天分文件,
+// 任何"某资产的完整历史"都要等全量 IO, 所以终态式发布与快速首帧不可兼得,
+// 这里选收敛式: 视图从第一批起就是全市场全时段的完整图景, 只是精度逐批收紧.
+//
+// 发布协议 (单调收敛, UI 画已发布快照; 与 Transform 同一 flow):
+//
+//   worker (DistService 单线程编排; build 起一波 n_threads 常驻线程, 每批三道栅栏):
+//     for 每批 kDaysPerBatch 个抽样天:
+//       Phase IO:   抢单天并行载入 → 资产主序批平面 [A][批天][分钟] (DayBatchPlane, 与 Transform 共用:
+//                   f16; valid 门控与真 NaN 折叠成统一哨兵, NaN 就地记账)
+//       ── 栅栏 ──
+//       Phase 扫描: 抢 kAssetBlock 个活跃资产一块, 全在锁外:
+//                   每个资产: integrity 账目 + stride 抽样喂聚合槽私有副本 (shard)
+//                   + 全量样本 → 该资产私有 sketch → 顺手导出整条 AssetLine (PDF/矩/W2) 到 staging.
+//                   活跃资产一视同仁 —— 每批覆盖 universe × 批内天, 收敛维度只有天,
+//                   跑完即 universe × 全区间的终态 (UI 只画其中固定随机子集的折线)
+//       ── 栅栏 ──
+//       Phase 归约: shard 两两并行归约 (log2 步) → shard 0 并入 Runtime 累加器 (全程锁外)
+//       ── 栅栏 (completion, 单线程): 累加器导出 PdfSnap 成品 (锁外) → 短锁 swap 发布 + 进度 + epoch ──
+//
+//   universe: A 轴 = universe 子轴 (与特征库文件列序一致, 见 UniverseAxis) ——
+//     平面 / lines / sketch 都只有子轴大小, 每个槽都是活跃资产, 不存在空列.
+//     槽位 = 子轴下标; AssetLine.asset 存全局轴下标 (UI 查 items/行业用).
+//
+//   UI (每帧): 持 mutex 渲染; 全部视图消费 PdfSnap 快照, 零计算零重建只画
+//     (增量收敛每批都作废 sketch 缓存, 拉模式会让 UI 每帧重建几百条 — 故推模式).
+//   四个维度对仗: 月度漂移 (months) / 周内偏移 (by_weekday) / 日内偏移 (by_tod) / 资产截面 (lines),
+//     UI 一条通用焦点滑条按选中维度切换 (焦点槽 = 高亮 + 详情).
+//   重算: reset 不清展示字段 (旧图留住), 首批 publish 整体覆盖 —— 与 Transform 同一约定.
+//   生命周期: 进 Features 任务且输入就绪 → 起 worker; 选中特征/层变了 → 新请求取消在跑重算;
+//             切走 Tab → 只中断, 内存与 worker 保留; 切回 Tab → 自动重算; 切出 Features 任务 → clear() 整体释放.
 // ============================================================================
 
-static constexpr size_t kMinSamples = 1000; // sample不够的不纳入统计
-static constexpr size_t KLL_CAPACITY = 512;
-static constexpr size_t KLL_RESOLUTION = 1024;
+static constexpr size_t kMinSamples = 1000; // 全局 sketch 达到此样本数才作 W2 参考
+static constexpr int kW2Deciles = 19;       // W2 用的分位点: 5%, 10%, ..., 95%
 
-struct Dist {
+// 总样本预算: 超出则日抽样 (stride 与交易周互质避免星期偏置). 分批后平面只存一批,
+// 内存不再约束天数 —— 这个预算只是总扫描/IO 时长的旋钮, 5 年 × 5000 标的在预算内全量.
+static constexpr size_t kMaxTotalSamples = size_t(2) << 30;
 
-  // ==========================================================================
-  // Foundation Types
-  // ==========================================================================
+// 日内桶: 按时钟 10 分钟对齐 (09:15-09:19 单独一桶 = 集合竞价; 午休不跨桶), 共 kTodBins 个.
+// 桶键 = 时钟分钟 / 10, 上下午各自连续编号 → 槽位紧凑无空洞.
+static constexpr size_t kTodBinMinutes = 10;
+constexpr size_t tod_bin_of(size_t l1) {
+  const ClockTime c = L1_to_Clock(l1);
+  const size_t key = (static_cast<size_t>(c.hour) * 60 + c.minute) / kTodBinMinutes;
+  constexpr size_t key_am0 = MORNING_START_MIN / kTodBinMinutes;
+  constexpr size_t n_am = (MORNING_END_MIN - 1) / kTodBinMinutes - key_am0 + 1;
+  constexpr size_t key_pm0 = AFTERNOON_START_MIN / kTodBinMinutes;
+  return l1 < MORNING_MINUTES ? key - key_am0 : n_am + key - key_pm0;
+}
+static constexpr size_t kTodBins = tod_bin_of(TRADE_MINUTES_PER_DAY - 1) + 1;
+static_assert(tod_bin_of(0) == 0 && tod_bin_of(MORNING_MINUTES) == tod_bin_of(MORNING_MINUTES - 1) + 1);
+// 桶首分钟 (L1 下标) → UI 标签 "HH:MM"
+constexpr std::array<uint16_t, kTodBins> make_tod_bin_start() {
+  std::array<uint16_t, kTodBins> s{};
+  for (size_t l1 = TRADE_MINUTES_PER_DAY; l1-- > 0;)
+    s[tod_bin_of(l1)] = static_cast<uint16_t>(l1);
+  return s;
+}
+inline constexpr auto kTodBinStart = make_tod_bin_start();
 
-  // KLL with lazy moments (computed from weighted samples on demand)
-  struct KLLWithMoments {
-    KLLcache kll;
+// 聚合槽 (月/星期/日内/全局) 的目标样本量. KLL 的分位误差 ε≈1/k 只由容量决定, 与样本数
+// 无关 —— 5 年全市场灌进去的几亿样本, 最终也只存下 k·log2(n/k) ≈ 1 万个点, 早已饱和.
+// 所以按总量自适应 stride 抽到这个量级即可, 图上看不出差别. 每资产的资产槽仍吃全量.
+static constexpr size_t kAggTargetSamples = size_t(32) << 20; // 32M
 
-    explicit KLLWithMoments(size_t k = KLL_CAPACITY, size_t n_recon = KLL_RESOLUTION) 
-        : kll(k, n_recon) {}
+struct Dist : analysis::StreamState {
+  using Integrity = analysis::Integrity;
 
-    // Move only (KLLcache is move-only)
-    KLLWithMoments(KLLWithMoments &&) noexcept = default;
-    KLLWithMoments &operator=(KLLWithMoments &&) noexcept = default;
-    KLLWithMoments(const KLLWithMoments &) = delete;
-    KLLWithMoments &operator=(const KLLWithMoments &) = delete;
-
-    void addBatch(const std::vector<float> &samples) {
-      kll.addBatch(samples);
-    }
-
-    void merge(const KLLWithMoments &o) {
-      kll.mergeWith(o.kll);
-    }
-
-    void clear() {
-      kll.clear();
-    }
-
-    bool empty() const { return kll.empty(); }
-    uint64_t count() const { return kll.totalCount(); }
-
-    // Moments (lazy, O(stored_size) ≈ O(k * log(n/k)))
-    double mean() const { return kll.empty() ? 0.0 : kll.mean(); }
-    double var() const { return kll.empty() ? 0.0 : kll.var(); }
-    double skew() const { return kll.empty() ? 0.0 : kll.skew(); }
-    double kurt() const { return kll.empty() ? 0.0 : kll.kurt(); }
-
-    // Quantile query: simple linear interpolation on ICDF grid
-    double quantile(double q) const {
-      if (kll.empty()) return 0.0;
-      auto icdf = kll.exportICDF();
-      return interpolate(q, icdf.x, icdf.y, icdf.n);
-    }
-
-    // CDF query: simple linear interpolation on CDF grid
-    double queryCDF(double x) const {
-      if (kll.empty()) return 0.0;
-      auto cdf = kll.exportCDF();
-      return interpolate(x, cdf.x, cdf.y, cdf.n);
-    }
-
-    // Export PDF grid (zero-copy)
-    void exportPDF(const float *&x, const float *&f, size_t &n) const {
-      if (kll.empty()) {
-        x = nullptr;
-        f = nullptr;
-        n = 0;
-        return;
-      }
-      auto pdf = kll.exportPDF();
-      x = pdf.x;
-      f = pdf.y;
-      n = pdf.n;
-    }
-
-    // Export CDF grid (zero-copy)
-    void exportCDF(const float *&x, const float *&F, size_t &n) const {
-      if (kll.empty()) {
-        x = nullptr;
-        F = nullptr;
-        n = 0;
-        return;
-      }
-      auto cdf = kll.exportCDF();
-      x = cdf.x;
-      F = cdf.y;
-      n = cdf.n;
-    }
-
-    // Export ICDF grid (zero-copy)
-    void exportQuantile(const float *&u, const float *&Q, size_t &n) const {
-      if (kll.empty()) {
-        u = nullptr;
-        Q = nullptr;
-        n = 0;
-        return;
-      }
-      auto icdf = kll.exportICDF();
-      u = icdf.x;
-      Q = icdf.y;
-      n = icdf.n;
-    }
-
-  private:
-    // Simple linear interpolation on precomputed grid
-    static double interpolate(double query, const float* x, const float* y, size_t n) {
-      if (n == 0) return 0.0;
-      if (n == 1) return y[0];
-      if (query <= x[0]) return y[0];
-      if (query >= x[n-1]) return y[n-1];
-      
-      size_t lo = 0, hi = n - 1;
-      while (hi - lo > 1) {
-        size_t mid = (lo + hi) / 2;
-        if (x[mid] <= query) lo = mid;
-        else hi = mid;
-      }
-      
-      double t = (query - x[lo]) / (x[hi] - x[lo]);
-      return y[lo] + t * (y[hi] - y[lo]);
-    }
-  };
-
-  // Data integrity counters
-  struct Integrity {
-    size_t n_total = 0;
-    size_t n_valid = 0;
-    size_t n_zero = 0;
-    size_t n_nan = 0;
-    size_t n_pos_inf = 0;
-    size_t n_neg_inf = 0;
-    float val_min = 0.0f;
-    float val_max = 0.0f;
-
-    void add(const Integrity &o) {
-      n_total += o.n_total;
-      n_valid += o.n_valid;
-      n_zero += o.n_zero;
-      n_nan += o.n_nan;
-      n_pos_inf += o.n_pos_inf;
-      n_neg_inf += o.n_neg_inf;
-      if (o.n_valid > 0) {
-        if (n_valid == o.n_valid) {
-          // First valid data
-          val_min = o.val_min;
-          val_max = o.val_max;
-        } else {
-          val_min = std::min(val_min, o.val_min);
-          val_max = std::max(val_max, o.val_max);
-        }
-      }
-    }
-
-    float valid_pct() const {
-      return n_total > 0 ? 100.0f * n_valid / n_total : 0.0f;
-    }
-
-    float zero_pct() const {
-      return n_valid > 0 ? 100.0f * n_zero / n_valid : 0.0f;
-    }
-
-    float nan_pct() const {
-      return n_total > 0 ? 100.0f * n_nan / n_total : 0.0f;
-    }
-
-    float inf_pct() const {
-      return n_total > 0 ? 100.0f * (n_pos_inf + n_neg_inf) / n_total : 0.0f;
-    }
-
-    void clear() { *this = Integrity{}; }
-
-    void update_minmax(float val) {
-      if (n_valid == 1) {
-        val_min = val_max = val;
-      } else {
-        if (val < val_min) val_min = val;
-        if (val > val_max) val_max = val;
-      }
-    }
+  // 每资产一条线 (槽位 == 子轴下标) + 相对全局分位的 W2 偏移
+  struct AssetLine : analysis::AssetLine {
+    float w2 = -1.0f; // 均值校准 W2, 相对上一批末的全局分位 (逐批收敛); < 0 = 参考未就绪
   };
 
   // ==========================================================================
-  // Monthly Cache
+  // 发布快照 (worker 批末短锁 swap; UI 持锁只画)
   // ==========================================================================
-
-  struct MonthlyCache {
-    std::string month; // "YYYYMM"
-
-    Integrity integrity;
-
-    std::vector<KLLWithMoments> by_asset;   // [n_assets]
-    std::vector<KLLWithMoments> by_hour;    // [24] dynamic
-    std::vector<KLLWithMoments> by_weekday; // [7] dynamic
-    KLLWithMoments total;
-
-    size_t n_assets = 0;
-    bool valid = false;
-
-    void clear() {
-      month.clear();
-      integrity.clear();
-      by_asset.clear();
-      by_hour.clear();
-      by_weekday.clear();
-      total.clear();
-      n_assets = 0;
-      valid = false;
-    }
-
-    void init(size_t n_assets_val, size_t kll_k = KLL_CAPACITY) {
-      n_assets = n_assets_val;
-      by_asset.clear();
-      by_asset.reserve(n_assets);
-      for (size_t i = 0; i < n_assets; ++i) {
-        by_asset.emplace_back(kll_k);
-      }
-      by_hour.clear();
-      by_hour.reserve(24);
-      for (size_t i = 0; i < 24; ++i) {
-        by_hour.emplace_back(kll_k);
-      }
-      by_weekday.clear();
-      by_weekday.reserve(7);
-      for (size_t i = 0; i < 7; ++i) {
-        by_weekday.emplace_back(kll_k);
-      }
-      total = KLLWithMoments(kll_k);
-    }
-
-  };
+  std::vector<analysis::AggPdf> months;     // [n_months] 月度漂移 (月键 = config 区间月份表, UI 自持)
+  std::vector<analysis::AggPdf> by_weekday; // [7]
+  std::vector<analysis::AggPdf> by_tod;     // [kTodBins] 日内 10 分钟桶
+  analysis::AggPdf global;                  // 全区间
+  std::vector<AssetLine> lines;             // [A_sub] 槽位 == 子轴下标, .asset = 全局轴下标
+  Integrity integrity;                      // 全区间
+  // 聚合槽抽样 stride (1 = 全量). 月/星期/日内/全局的 n 是抽样后的数, 资产线恒为全量 ——
+  // UI 得把这个比例说出来, 免得两边的 n 并列看着矛盾.
+  std::atomic<size_t> agg_stride{1};
 
   // ==========================================================================
-  // Query Result
+  // Methods (worker 线程调用)
   // ==========================================================================
 
-  struct QueryResult {
-    struct BinStats {
-      std::string key;
-      size_t n_samples = 0;
+  Dist();
+  ~Dist();
 
-      // Moments
-      float mean = 0.0f;
-      float variance = 0.0f;
-      float skewness = 0.0f;
-      float kurtosis = 0.0f;
+  // 重置构建参数并进入 Building. cols = [值列 (+ valid 列)]; global_ids = 子轴 → 全局轴映射
+  // (UniverseAxis::ids). 展示字段不清 (旧图留住), universe 变了才整体重建.
+  void reset_for_build(std::vector<size_t> cols, std::vector<std::string> month_keys,
+                       std::vector<uint32_t> global_ids);
 
-      // Quantiles: q01, q05, q25, q50, q75, q95, q99
-      std::array<float, 7> quantiles = {};
+  // 全区间构建: 分批流式 (每批 IO → 扫描 → 归约 → 发布); 被取消返回 false
+  bool build(FeatureRead &reader, const std::atomic<bool> &cancel);
 
-      // PDF (zero-copy pointers to KLL internal cache)
-      const float *pdf_x = nullptr;
-      const float *pdf_y = nullptr;
-      size_t pdf_n = 0;
+  void clear();
 
-      void extract_from(const KLLWithMoments &src) {
-        n_samples = src.count();
-        mean = static_cast<float>(src.mean());
-        variance = static_cast<float>(src.var());
-        skewness = static_cast<float>(src.skew());
-        kurtosis = static_cast<float>(src.kurt());
-
-        if (n_samples > 0) {
-          quantiles[0] = static_cast<float>(src.quantile(0.01));
-          quantiles[1] = static_cast<float>(src.quantile(0.05));
-          quantiles[2] = static_cast<float>(src.quantile(0.25));
-          quantiles[3] = static_cast<float>(src.quantile(0.50));
-          quantiles[4] = static_cast<float>(src.quantile(0.75));
-          quantiles[5] = static_cast<float>(src.quantile(0.95));
-          quantiles[6] = static_cast<float>(src.quantile(0.99));
-
-          // Zero-copy: get pointers to KLL internal cache
-          src.exportPDF(pdf_x, pdf_y, pdf_n);
-        }
-      }
-    };
-
-    // Storage for merged KLLs (keeps pointers valid)
-    std::vector<KLLWithMoments> kll_storage;
-    std::vector<BinStats> bins;
-    Integrity integrity;
-    bool valid = false;
-
-    void clear() {
-      kll_storage.clear();
-      bins.clear();
-      integrity.clear();
-      valid = false;
-    }
-  };
-
-
-  // ==========================================================================
-  // Compute Control
-  // ==========================================================================
-
-  struct Compute {
-    enum class Status : uint8_t {
-      Idle,
-      Building,
-      Querying,
-      Done,
-      Error,
-      Cancelled
-    };
-
-    Status status = Status::Idle;
-    std::string error;
-
-    std::atomic<size_t> done{0};
-    std::atomic<size_t> total{0};
-    std::atomic<bool> cancel{false};
-
-    float progress() const {
-      size_t t = total.load();
-      return t > 0 ? 100.0f * done.load() / t : 0.0f;
-    }
-
-    bool is_idle() const {
-      return status == Status::Idle || status == Status::Done;
-    }
-
-    bool is_busy() const {
-      return status == Status::Building || status == Status::Querying;
-    }
-
-    void reset() {
-      status = Status::Idle;
-      error.clear();
-      done = 0;
-      total = 0;
-      cancel = false;
-    }
-  };
-
-  // ==========================================================================
-  // Input Control
-  // ==========================================================================
-
-  struct Input {
-    enum class GroupBy : uint8_t { MONTH, WEEKDAY, HOUR, ASSETS };
-
-    GroupBy group_by = GroupBy::MONTH;
-    int focus_month_idx = -1; // for trajectory highlight
-
-    // Cache keys for change detection
-    int feature_idx = -1;
-    int level = -1;
-    std::string month_range;
-
-    bool has_changes(int feat_idx, int lvl, const std::string &range) const {
-      return feature_idx != feat_idx || level != lvl || month_range != range;
-    }
-
-    void update_cache(int feat_idx, int lvl, const std::string &range) {
-      feature_idx = feat_idx;
-      level = lvl;
-      month_range = range;
-    }
-  };
-
-  // ==========================================================================
-  // Main Data Members
-  // ==========================================================================
-
-  Input input;
-  std::vector<MonthlyCache> cache; // [n_months], sorted by month
-  QueryResult result;
-  Compute compute;
-
-  // Global aggregations (computed once, reused for PDF visualization)
-  std::vector<KLLWithMoments> global_by_hour;    // [24]
-  std::vector<KLLWithMoments> global_by_weekday; // [7]
-  std::vector<KLLWithMoments> global_by_asset;   // [n_assets]
-  KLLWithMoments global_total;                   // merged from all assets
-
-  // ==========================================================================
-  // Stability Visualization (cross-sectional distribution stability)
-  // ==========================================================================
-
-  struct StabilityViz {
-    // Only includes assets with count >= 1000
-    std::vector<size_t> asset_idx; // original asset indices [n_valid]
-    std::vector<float> x_norm;     // normalized x position [0,1] [n_valid]
-    std::vector<float> color_t;    // color parameter [0,1] [n_valid]
-    float score_min = 0.0f;        // min signed-square score (for label)
-    float score_max = 0.0f;        // max signed-square score (for label)
-
-    bool valid = false;
-
-    void clear() {
-      asset_idx.clear();
-      x_norm.clear();
-      color_t.clear();
-      score_min = score_max = 0.0f;
-      valid = false;
-    }
-  };
-  StabilityViz stability;
-
-  // ==========================================================================
-  // Feature Cache (for OrderFlow plot overlay)
-  // ==========================================================================
-  // Stores resampled feature data at minute granularity (L1 index 0-254)
-  // All levels (L0/L1/L2) are converted to minute-level OHLC bars
-
-  struct FeatureCache {
-    // Single minute bar (OHLC aggregation)
-    struct MinuteBar {
-      float open = 0.0f;
-      float high = std::numeric_limits<float>::lowest();
-      float low = std::numeric_limits<float>::max();
-      float close = 0.0f;
-      bool valid = false;
-
-      void update(float val) {
-        if (!valid) {
-          open = val;
-          high = val;
-          low = val;
-          valid = true;
-        }
-        if (val > high)
-          high = val;
-        if (val < low)
-          low = val;
-        close = val;
-      }
-
-      void clear() {
-        open = 0.0f;
-        high = std::numeric_limits<float>::lowest();
-        low = std::numeric_limits<float>::max();
-        close = 0.0f;
-        valid = false;
-      }
-    };
-
-    // Single day cache (per asset)
-    struct DayCache {
-      std::string date;                                    // "YYYYMMDD"
-      std::vector<std::vector<MinuteBar>> asset_bars;      // [asset_idx][minute_idx]
-
-      void init(size_t n_assets) {
-        asset_bars.resize(n_assets);
-        for (auto &bars : asset_bars) {
-          bars.resize(255);
-          for (auto &bar : bars)
-            bar.clear();
-        }
-      }
-
-      void clear() {
-        date.clear();
-        asset_bars.clear();
-      }
-    };
-
-    std::vector<DayCache> days;              // sorted by date (after finalize)
-    std::map<std::string, size_t> date_to_idx;
-    size_t n_assets = 0;                     // number of assets
-    int level = -1;
-    int feature_idx = -1;
-    bool valid = false;
-
-    // Mutex for thread-safe day insertion during parallel build
-    mutable std::mutex mutex;
-
-    void clear() {
-      std::lock_guard<std::mutex> lock(mutex);
-      days.clear();
-      date_to_idx.clear();
-      n_assets = 0;
-      level = -1;
-      feature_idx = -1;
-      valid = false;
-    }
-
-    // Thread-safe: add days from a month (called from build_month)
-    void add_days(std::vector<DayCache> &&month_days) {
-      std::lock_guard<std::mutex> lock(mutex);
-      for (auto &day : month_days) {
-        days.push_back(std::move(day));
-      }
-    }
-
-    // Build date index after all months are processed (called from finalize)
-    void build_index() {
-      // Sort by date
-      std::sort(days.begin(), days.end(),
-                [](const DayCache &a, const DayCache &b) { return a.date < b.date; });
-      // Build index
-      date_to_idx.clear();
-      for (size_t i = 0; i < days.size(); ++i) {
-        date_to_idx[days[i].date] = i;
-      }
-      valid = true;
-    }
-
-    // Check if cache matches current selection
-    bool matches(int lvl, int feat_idx) const {
-      return valid && level == lvl && feature_idx == feat_idx;
-    }
-  };
-
-  FeatureCache feature_cache;
-
-  // ==========================================================================
-  // Methods - Build
-  // ==========================================================================
-
-  // Build single month cache (thread-safe, called from worker)
-  void build_month(size_t cache_idx, const std::string &features_dir,
-                   const Feature &feature, const Asset &asset);
-
-  // Build all months (dispatch to thread pool)
-  void build_all(const std::vector<std::string> &months,
-                 const std::string &features_dir, const Feature &feature,
-                 const Asset &asset,
-                 std::function<void(std::function<void()>)> submit);
-
-  // ==========================================================================
-  // Methods - Finalize & Query
-  // ==========================================================================
-
-  // Finalize after build_all completes: build globals + assets + query
-  void finalize();
-
-  // Re-query with different grouping (for UI group_by switching)
-  void query(Input::GroupBy group_by);
-
-  // ==========================================================================
-  // Methods - Control
-  // ==========================================================================
-
-  void cancel() {
-    compute.cancel = true;
-    compute.status = Compute::Status::Cancelled;
-  }
-
-  void clear() {
-    input = Input{};
-    cache.clear();
-    result.clear();
-    compute.reset();
-    global_by_hour.clear();
-    global_by_weekday.clear();
-    global_by_asset.clear();
-    global_total.clear();
-    stability.clear();
-    feature_cache.clear();
-  }
-
-  bool need_rebuild(int feat_idx, int lvl, const std::string &range) const {
-    return input.has_changes(feat_idx, lvl, range);
-  }
+private:
+  struct Runtime; // worker 私有 (批平面 / sketch / staging / shard), 定义在 Dist.cpp
+  std::unique_ptr<Runtime> rt_;
+  // 构建参数 (UI 不看): reset 时定好, build 全程只读
+  std::vector<size_t> columns_;
+  std::vector<std::string> months_;
+  std::vector<uint32_t> global_ids_;
 };

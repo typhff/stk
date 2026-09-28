@@ -84,21 +84,8 @@ struct CompressionStats {
   float ratio = 0.0;
 };
 
-// Helper to find column index by name in schema
-constexpr size_t find_column_index(const ColumnMeta *schema, size_t schema_size, std::string_view column_name) {
-  for (size_t i = 0; i < schema_size; ++i) {
-    if (schema[i].column_name == column_name) {
-      return i;
-    }
-  }
-  return schema_size; // Return invalid index if not found
-}
-
-// Get bitwidth for a column from schema
-constexpr uint8_t get_column_bitwidth(const ColumnMeta *schema, size_t schema_size, std::string_view column_name) {
-  size_t index = find_column_index(schema, schema_size, column_name);
-  return (index < schema_size) ? schema[index].bit_width : 0;
-}
+// find_column_index / get_column_bitwidth / SCHEMA_SIZE 在 L2_DataType.hpp,
+// 与 Snapshot_Schema 同处一地 (decoder 那侧也用同一份)
 
 // Calculate max value from bitwidth
 constexpr uint64_t bitwidth_to_max(uint8_t bitwidth) {
@@ -110,8 +97,6 @@ template <typename T>
 constexpr T clamp_to_bound(uint64_t value, T bound_val) {
   return static_cast<T>(value > bound_val ? bound_val : value);
 }
-
-constexpr size_t SCHEMA_SIZE = sizeof(Snapshot_Schema) / sizeof(Snapshot_Schema[0]);
 
 // Order 各字段的上界.
 //
@@ -247,6 +232,12 @@ private:
   // 当前资产累计的坏行数 (字段数不足 / 代码字段不是 .SZ|.SH). 非零即判定
   // 源损坏, finish_asset 报 CorruptSource 并带上行数, 方便定位到具体标的.
   size_t bad_line_count_ = 0;
+
+  // 当前资产累计的"价格字段用了科学计数法"的记录数 (见 Validator::PriceScientific).
+  // parse_numeric_field 不认 'e', 这种价格会被解析成 0 — 高价股整天的逐笔价格失真.
+  // 在 parse_order_line/parse_trade_line 里与 bad_lines 同一行内计数 (对仗),
+  // 不另起独立扫描, 也不进 CSVOrder (不污染下游).
+  size_t sci_price_count_ = 0;
 
   // 准入校验 (见 L2_Validator.hpp). validator_ 内部的哈希表跨资产复用.
   MarketSummary market_;

@@ -1,14 +1,13 @@
 #include "gui/task_tools/TaskTools.hpp"
 #include "gui/Tasks.hpp"
 #include "gui/task_tools/ui/TabLatex.hpp"
-#include "shared/SharedData.hpp"
 #include "imgui.h"
 #include "latex.h"
+#include "shared/SharedData.hpp"
 
 namespace GUI::Tasks {
 
 struct TaskToolsState {
-  int selected_tab = 0;
   std::unique_ptr<Tools::LatexEditorState> latex_state;
   bool latex_engine_initialized = false;
 };
@@ -36,19 +35,11 @@ TaskHandle CreateToolsTask() {
     // 什么都不做，保留所有状态
   };
 
-  handle.DrawPanel = [state](SharedData& data) {
+  handle.Draw = [state](SharedData &data, int /*idx*/) {
     ImGui::BeginChild("ToolsPanel");
-
-    if (ImGui::BeginTabBar("ToolsTabs")) {
-      if (ImGui::BeginTabItem("LaTeX")) {
-        if (state->latex_state) {
-          Tools::DrawLatexEditor(*state->latex_state);
-        }
-        ImGui::EndTabItem();
-      }
-      ImGui::EndTabBar();
+    if (state->latex_state) {
+      Tools::DrawLatexEditor(*state->latex_state);
     }
-
     ImGui::EndChild();
   };
 
@@ -65,4 +56,3 @@ TaskHandle CreateToolsTask() {
 }
 
 } // namespace GUI::Tasks
-

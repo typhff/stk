@@ -1,7 +1,6 @@
 #pragma once
 
-#include "FeatureStoreConfig.hpp"
-#include "ZstdHelper.hpp"
+#include "FeatureStoreConfig.hpp" // 含落盘编码选型 FeatureCodec / CODEC_ENABLED
 #include "misc/logging.hpp"
 #include <algorithm>
 #include <atomic>
@@ -11,37 +10,25 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
-#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
-#ifdef _WIN32
-#include <io.h>
-#include <share.h>
-#include <windows.h>
-#undef min
-#undef max
-#elif defined(__APPLE__)
+#ifdef __APPLE__
 #include <sys/sysctl.h>
 #else
-#include <fstream>
+#include <sys/mman.h> // madvise(MADV_HUGEPAGE): 张量池上透明大页
 #include <unistd.h>
 #endif
 
-// 跨平台获取系统总物理内存 (字节)
+// 系统总物理内存 (字节)
 inline size_t get_system_memory_bytes() {
-#ifdef _WIN32
-  MEMORYSTATUSEX status;
-  status.dwLength = sizeof(status);
-  GlobalMemoryStatusEx(&status);
-  return status.ullTotalPhys;
-#elif defined(__APPLE__)
+#ifdef __APPLE__
   int mib[2] = {CTL_HW, HW_MEMSIZE};
   int64_t size;
   size_t len = sizeof(size);
@@ -56,7 +43,7 @@ inline size_t get_system_memory_bytes() {
 // page cache 之外的占用对普通 new[] 都不可用. Linux 用 MemAvailable
 // (内核对"可分配而不触发 OOM/换页"的估计), 其他平台退化为总内存.
 inline size_t get_available_memory_bytes() {
-#if !defined(_WIN32) && !defined(__APPLE__)
+#ifndef __APPLE__
   std::ifstream f("/proc/meminfo");
   std::string key;
   size_t kb;
@@ -69,192 +56,147 @@ inline size_t get_available_memory_bytes() {
   return get_system_memory_bytes();
 }
 
-// ============================================================================
-// FEATURE STORE CONFIGURATION
-// ============================================================================
-#define STORE_UNIFIED_DAILY_TENSOR false
-#define POOL_SIZE_FACTOR 2
+// 池 slot 数 = 在飞日期上限: TS 当前日 (可超前 1-2 日) + CS 尾随日 + IO flush 中的日.
+inline constexpr size_t kDefaultPoolSlots = 4;
 
 // ============================================================================
-// FEATURE STORE - Simple, robust, no race conditions
+// FEATURE STORE - 按日门控的张量池
+//
+// 并发模型 (回测): TS worker 是资产串行的 (一个资产写完一整天才换下一个),
+// "秒级流式伴随"在这种调度下没有可用的进度语义 —— 且 label / L1 分钟行都是
+// 向过去回填, 行级进度天然罩不住. 所以门控就是按日, 计数粒度是 asset-day:
+//
+//   TS:  ts_open(date) → 句柄写 (纯指针算术, 无锁无验证) → 每资产 ts_close
+//   CS:  cs_open(date) 阻塞至本日 assets_done == num_assets (universe 子轴) → 整日扫 → cs_close
+//   IO:  io_try_flush: 摘 DONE → 落盘 → reset → FREE
+//
+// 按资产计数 (而非按 worker close 计数) 使资产处置权可在 worker 间转移: 领跑
+// worker 可从落后 worker 接手资产并回填旧日期 (旧日 slot 未计满必为 BUSY,
+// ts_open 随时可再取句柄), 见 sequential_worker 的负载再平衡. 资产内日序由
+// 调度侧的 claim/done 原子保证, 因此 "d+1 日全资产计满 ⇒ d 日已计满" ——
+// 日完成天然单调, ts_days_done_ 只增.
+//
+// slot 生命周期: FREE → BUSY (首个 ts_open) → DONE (cs_close) → FLUSH → FREE.
+// 句柄在有效期内被状态机钉住 (TS 未计满不给 CS, CS 未 done 不给 IO), 不可能
+// 被回收 —— 不需要 epoch / 每次访问的缓存验证. 数值一致性与调度形态无关, 由
+// 输入契约锚定 (见 CoreSequential.hpp / CoreCrosssection.hpp), 按日门控只是
+// 回测里的因果保证.
 // ============================================================================
 class GlobalFeatureStore {
-private:
-  // Tensor lifecycle states (NEW ARCHITECTURE)
+public:
   enum class TensorState : uint8_t {
-    FREE = 0, // Available for allocation
-    INIT = 1, // Being initialized
-    BUSY = 2, // Active (TS writing + CS reading/writing)
-    DONE = 3, // CS finished, ready for flush
-    FLUSH = 4 // IO worker writing to disk
+    FREE = 0,  // 可分配
+    BUSY = 1,  // TS 写; TS 全部 close 后 CS 读写
+    DONE = 2,  // CS 完成, 待落盘
+    FLUSH = 3, // IO 落盘中
   };
 
-  // Per-date slot (NEW ARCHITECTURE with two-level sync)
+  // Per-date slot
   struct Slot {
-    // State machine and lifecycle
     std::atomic<TensorState> state{TensorState::FREE};
-    std::atomic<uint32_t> epoch{0}; // Generation number for cache invalidation
-    char date[16] = {0};            // Fixed-size date string "YYYYMMDD"
-    feature_storage_t *data[LEVEL_COUNT] = {nullptr};
+    std::atomic<uint32_t> assets_done{0};             // == num_assets ⇒ 本日 TS 全部写完 (CS 放行)
+    char date[16] = {0};                              // "YYYYMMDD"
+    feature_storage_t *data[LEVEL_COUNT] = {nullptr}; // 每层 [T][F][A]
 
-    // Depth data [T][F_depth][A] (separate storage for orderflow)
-    feature_storage_t *depth_data = nullptr;
-
-    // Two-level synchronization (key optimization: O(W) scan instead of O(A))
-    size_t *ts_write_pos = nullptr;                   // [A] per-asset write position (TS-local, no sync)
-    std::atomic<uint64_t> *ts_worker_state = nullptr; // [W] packed: [48b:min_pos][1b:done][15b:reserved]
-    size_t cs_read_pos{0};                            // CS cached safe position (CS-local, no sync)
-
-    // WorkerState bit layout helpers
-    static constexpr uint64_t MIN_POS_MASK = 0x0000FFFFFFFFFFFF; // bits 0-47
-    static constexpr uint64_t DONE_FLAG_BIT = 1ULL << 48;        // bit 48
-
-    static uint64_t pack_worker_state(size_t min_pos, bool done) {
-      return (min_pos & MIN_POS_MASK) | (done ? DONE_FLAG_BIT : 0);
-    }
-
-    static size_t unpack_min_pos(uint64_t state) {
-      return state & MIN_POS_MASK;
-    }
-
-    static bool unpack_done(uint64_t state) {
-      return (state & DONE_FLAG_BIT) != 0;
-    }
-
-    // Async reset support
-    bool needs_reset{false};
-
-    void allocate(size_t num_assets, size_t num_ts_workers) {
+    void allocate(size_t num_assets) {
+      // 张量按 2MB 对齐并 madvise(MADV_HUGEPAGE): 透明大页是普通匿名内存,
+      // 进程退出/崩溃由内核自动回收, 不需要 nr_hugepages 静态预留 (那种预留
+      // 会从 MemAvailable 里整块扣掉, 谁都用不了). 需要系统
+      // /sys/kernel/mm/transparent_hugepage/enabled = madvise 或 always.
+      // 收益: TS 写行是列间 stride (F 列 × A×2B ≈ 11.8KB), 4K 页下每 tick
+      // 踩 F 个不同页, dTLB 压力大; 2M 页覆盖整列邻域, miss 显著减少.
+      constexpr size_t kHugePage = 2ull * 1024 * 1024;
       for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-        const size_t total_bytes = MAX_ROWS_PER_LEVEL[lvl] * FIELDS_PER_LEVEL[lvl] * num_assets * sizeof(feature_storage_t);
-        const size_t aligned_bytes = ((total_bytes + 63) / 64) * 64;
-#ifdef _WIN32
-        data[lvl] = static_cast<feature_storage_t *>(_aligned_malloc(aligned_bytes, 64));
-#else
-        data[lvl] = static_cast<feature_storage_t *>(aligned_alloc(64, aligned_bytes));
+        // aligned_alloc 要求 size 是 alignment 的整数倍; 每层最多多占 <2MB
+        const size_t aligned_bytes = ((level_bytes(lvl, num_assets) + kHugePage - 1) / kHugePage) * kHugePage;
+        data[lvl] = static_cast<feature_storage_t *>(aligned_alloc(kHugePage, aligned_bytes));
+#if defined(__linux__)
+        madvise(data[lvl], aligned_bytes, MADV_HUGEPAGE);
 #endif
         assert(data[lvl]);
       }
-
-      // Allocate depth data (分钟频, T = DEPTH_ROWS = L1)
-      const size_t depth_total_bytes = DEPTH_ROWS * DEPTH_TOTAL_WIDTH * num_assets * sizeof(feature_storage_t);
-      const size_t depth_aligned_bytes = ((depth_total_bytes + 63) / 64) * 64;
-#ifdef _WIN32
-      depth_data = static_cast<feature_storage_t *>(_aligned_malloc(depth_aligned_bytes, 64));
-#else
-      depth_data = static_cast<feature_storage_t *>(aligned_alloc(64, depth_aligned_bytes));
-#endif
-      assert(depth_data);
-
-      ts_write_pos = new size_t[num_assets]();
-      ts_worker_state = new std::atomic<uint64_t>[num_ts_workers]();
     }
 
-    void reset(size_t num_assets, size_t num_ts_workers) {
-      for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-        const size_t total_bytes = MAX_ROWS_PER_LEVEL[lvl] * FIELDS_PER_LEVEL[lvl] * num_assets * sizeof(feature_storage_t);
-        std::memset(data[lvl], 0, total_bytes);
-      }
-
-      // Reset depth data
-      const size_t depth_total_bytes = DEPTH_ROWS * DEPTH_TOTAL_WIDTH * num_assets * sizeof(feature_storage_t);
-      std::memset(depth_data, 0, depth_total_bytes);
-
-      for (size_t i = 0; i < num_assets; ++i) {
-        ts_write_pos[i] = 0;
-      }
-      for (size_t i = 0; i < num_ts_workers; ++i) {
-        ts_worker_state[i].store(pack_worker_state(0, false), std::memory_order_relaxed);
-      }
-      cs_read_pos = 0;
+    void reset(size_t num_assets) {
+      for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl)
+        std::memset(data[lvl], 0, level_bytes(lvl, num_assets));
       std::memset(date, 0, sizeof(date));
+      assets_done.store(0, std::memory_order_relaxed);
     }
 
     ~Slot() {
-      for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-        if (data[lvl]) {
-#ifdef _WIN32
-          _aligned_free(data[lvl]);
-#else
-          free(data[lvl]);
-#endif
-        }
-      }
-      if (depth_data) {
-#ifdef _WIN32
-        _aligned_free(depth_data);
-#else
-        free(depth_data);
-#endif
-      }
-      delete[] ts_write_pos;
-      delete[] ts_worker_state;
+      for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl)
+        free(data[lvl]);
     }
   };
 
+  // 日句柄 (TS/CS 同一形态): open 时定址一次, 之后所有读写是纯指针算术 ——
+  // 热路径不再有字符串比较 / 原子验证 / slot 查找 (原先每 tick 4-6 次).
+  // 空句柄 = 没拿到 (池满 / 本日未就绪), try_open 以此表示失败.
+  struct Day {
+    Slot *slot = nullptr;
+    size_t A = 0;
+    explicit operator bool() const { return slot != nullptr; }
+  };
+
+private:
+  // 某层一天张量字节数 [T][F][A]
+  static constexpr size_t level_bytes(size_t lvl, size_t num_assets) {
+    return LEVELS[lvl].rows * LEVELS[lvl].width * num_assets * sizeof(feature_storage_t);
+  }
+
   // Config
-  const std::uint64_t axis_hash_; // A 轴前缀指纹, 落进每个特征文件头
-  const size_t num_assets_;
+  const std::uint64_t axis_hash_; // universe 子轴指纹 (UniverseAxis::hash), 落进每个特征文件头
+  const size_t num_assets_;       // A 维 = universe 子轴大小 (张量/落盘/门控全按它)
   const size_t num_ts_workers_;
   size_t pool_size_;
   std::string output_dir_;
-  const int cs_worker_id_;
-  const int io_worker_id_;
 
-  // Pool management (NEW ARCHITECTURE)
-  Slot *pool_ = nullptr;               // Slot array instead of pointer-to-pointer
-  mutable std::vector<int> free_list_; // Simple freelist (protected by pool_mutex_)
-  mutable std::map<std::string, size_t> date_to_slot_;
-  mutable std::mutex pool_mutex_; // For date_to_slot_ and free_list_
+  // Pool: 固定 slot 数组. 不需要 date→slot map / freelist / epoch ——
+  // slot 数由计算页配置, 线性扫 state 就是查找和空闲表.
+  Slot *pool_ = nullptr;
+  std::mutex pool_mutex_; // 只串行化 ts_open 的查找/分配; 其余状态转移无锁
 
-  // TS worker cache (lock-free hot path with epoch validation)
-  struct TSCacheEntry {
-    std::string date;
-    size_t slot_idx = SIZE_MAX;
-    uint32_t epoch = 0;
-  };
-  mutable std::vector<TSCacheEntry> ts_cache_;
+  // 计满 num_assets 的日数 (单调, 见 ts_close), 预取门控用
+  std::atomic<size_t> ts_days_done_{0};
+  std::atomic<size_t> cs_days_done_{0};
 
-  // CS worker cache (single-threaded with epoch validation)
-  struct CSCacheEntry {
-    std::string date;
-    size_t slot_idx = SIZE_MAX;
-    uint32_t epoch = 0;
-  };
-  mutable CSCacheEntry cs_cache_;
+  // Per-worker 已完成日数 (worker 自报, release; 领养方 acquire 读 —— 与被
+  // 领养资产的 core 构造/状态写入构成 happens-before). 负载再平衡的观测面.
+  std::unique_ptr<std::atomic<uint32_t>[]> ts_frontier_;
 
-  // Dynamic asset tracking: lazily populated during ts_update()
-  // Each worker records which assets it has actually written (decoupled from top-level assignment)
-  mutable std::vector<std::unordered_set<size_t>> assigned_assets_; // [worker_id] → {asset_ids}
+  // IO worker 专用复用缓冲 (单线程): 列抽取 / 头 + 压缩输出, 稳态零分配
+  std::vector<feature_storage_t> io_column_;
+  std::vector<uint8_t> io_buf_;
 
 public:
-  // axis_hash: AssetAxis::hash_at(num_assets), 写进每个特征文件头锁定列序
+  // num_assets: universe 子轴大小; axis_hash: UniverseAxis::hash, 写进每个
+  // 特征文件头锁定"列 → 资产"映射 (读端从同一 config 推导同一子轴比对)
   GlobalFeatureStore(size_t num_assets, size_t num_ts_workers,
                      std::uint64_t axis_hash,
                      const std::string &output_dir = "",
-                     int cs_worker_id = -1, int io_worker_id = -1)
+                     size_t pool_slots = kDefaultPoolSlots)
       : axis_hash_(axis_hash),
         num_assets_(num_assets), num_ts_workers_(num_ts_workers),
-        pool_size_(num_ts_workers * POOL_SIZE_FACTOR),
-        cs_worker_id_(cs_worker_id >= 0 ? cs_worker_id : static_cast<int>(num_ts_workers)),
-        io_worker_id_(io_worker_id >= 0 ? io_worker_id : static_cast<int>(num_ts_workers) + 1) {
+        pool_size_(pool_slots) {
+    assert(pool_size_ >= 2 && "Pool size too small, need at least 2 slots");
+    assert(num_assets_ >= 1 && "A 轴为空");
+
+    ts_frontier_ = std::make_unique<std::atomic<uint32_t>[]>(num_ts_workers_);
+    for (size_t w = 0; w < num_ts_workers_; ++w)
+      ts_frontier_[w].store(0, std::memory_order_relaxed);
 
     if (!output_dir.empty()) {
       output_dir_ = output_dir;
-      if (std::filesystem::exists(output_dir_)) {
-        std::filesystem::remove_all(output_dir_);
-      }
+      // 只建目录, 不清库: 清库/重算是调用方的显式决定 (回测全量重算见
+      // ComputeService), 构造副作用会让实盘复用 store 时误删历史特征.
       std::filesystem::create_directories(output_dir_);
     }
 
     // Calculate sizes
     size_t bytes_per_day = 0;
-    for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-      bytes_per_day += MAX_ROWS_PER_LEVEL[lvl] * num_assets * FIELDS_PER_LEVEL[lvl] * sizeof(feature_storage_t);
-    }
-    // Add depth data size
-    const size_t depth_bytes = DEPTH_ROWS * num_assets * DEPTH_TOTAL_WIDTH * sizeof(feature_storage_t);
-    bytes_per_day += depth_bytes;
+    for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl)
+      bytes_per_day += level_bytes(lvl, num_assets);
 
     // 限制 pool_size 不超过 40% 当前可用内存 (总内存会高估: HugePages 预留 /
     // 其他进程占用对普通分配不可用, 按总内存分池会被 OOM killer SIGKILL).
@@ -277,22 +219,12 @@ public:
 
     // Detailed dimension breakdown
     std::cout << "Dimension Details:\n";
-    // Add depth info
-    {
-      const size_t T = DEPTH_ROWS;
-      const size_t A = num_assets;
-      const size_t F = DEPTH_TOTAL_WIDTH;
-      printf("  Depth  [T=%6zu][F=%4zu][A=%4zu] = %.2f MB\n", T, F, A, depth_bytes / (1024.0 * 1024.0));
-    }
     for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-      const size_t T = MAX_ROWS_PER_LEVEL[lvl];
-      const size_t A = num_assets;
-      const size_t F = FIELDS_PER_LEVEL[lvl];
-      const size_t bytes = T * A * F * sizeof(feature_storage_t);
-      printf("  L%-5zu [T=%6zu][F=%4zu][A=%4zu] = %.2f MB\n", lvl, T, F, A, bytes / (1024.0 * 1024.0));
+      const auto &L = LEVELS[lvl];
+      printf("  %-6s [T=%6zu][F=%4zu][A=%4zu] = %.2f MB\n", L.level_name, L.rows, L.width, num_assets, level_bytes(lvl, num_assets) / (1024.0 * 1024.0));
     }
 
-    printf("\nPer-day tensor: %.2f MB (features + depth) | Pool size: %zu slots | Total: %.2f GB\n",
+    printf("\nPer-day tensor: %.2f MB | Pool size: %zu slots | Total: %.2f GB\n",
            bytes_per_day / (1024.0 * 1024.0),
            pool_size_,
            (bytes_per_day * pool_size_) / (1024.0 * 1024.0 * 1024.0));
@@ -309,37 +241,11 @@ public:
     std::atomic<size_t> progress_counter{0};
 
     auto allocate_slot = [&](size_t i) {
-      pool_[i].allocate(num_assets_, num_ts_workers_);
+      pool_[i].allocate(num_assets_);
+      pool_[i].reset(num_assets_); // memset 清零 = 坐实物理页 + FREE 态不变量: 拿来即写
 
-      // Touch all pages to force physical allocation
-      for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
-        const size_t total_bytes = MAX_ROWS_PER_LEVEL[lvl] * FIELDS_PER_LEVEL[lvl] * num_assets * sizeof(feature_storage_t);
-        const size_t page_size = 4096;
-        for (size_t offset = 0; offset < total_bytes; offset += page_size) {
-          reinterpret_cast<volatile char *>(pool_[i].data[lvl])[offset] = 0;
-        }
-        reinterpret_cast<volatile char *>(pool_[i].data[lvl])[total_bytes - 1] = 0;
-      }
-
-      // Touch depth data pages
-      {
-        const size_t total_bytes = DEPTH_ROWS * DEPTH_TOTAL_WIDTH * num_assets * sizeof(feature_storage_t);
-        const size_t page_size = 4096;
-        for (size_t offset = 0; offset < total_bytes; offset += page_size) {
-          reinterpret_cast<volatile char *>(pool_[i].depth_data)[offset] = 0;
-        }
-        reinterpret_cast<volatile char *>(pool_[i].depth_data)[total_bytes - 1] = 0;
-      }
-
-      // Initialize state and reset slot
-      pool_[i].state.store(TensorState::FREE, std::memory_order_relaxed);
-      pool_[i].reset(num_assets_, num_ts_workers_);
-      pool_[i].needs_reset = false;
-
-      size_t completed = ++progress_counter;
-      if (completed % 1 == 0 || completed == pool_size_) {
-        std::cout << "  " << completed << "/" << pool_size_ << " slots\r" << std::flush;
-      }
+      const size_t completed = ++progress_counter;
+      std::cout << "  " << completed << "/" << pool_size_ << " slots\r" << std::flush;
     };
 
     for (size_t tid = 0; tid < num_threads; ++tid) {
@@ -354,19 +260,8 @@ public:
       t.join();
     }
 
-    // Initialize free_list (all slots available, reverse order for stack-like LIFO)
-    free_list_.reserve(pool_size_);
-    for (int i = static_cast<int>(pool_size_) - 1; i >= 0; --i) {
-      free_list_.push_back(i);
-    }
-
     auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
     std::cout << "\nPhysical allocation complete in " << elapsed << " ms\n";
-
-    // Initialize TS worker cache and dynamic asset tracking
-    ts_cache_.resize(num_ts_workers_);
-    assigned_assets_.resize(num_ts_workers_); // Empty sets, populated lazily during ts_update()
-
     std::cout << "=================================\n\n";
   }
 
@@ -376,519 +271,217 @@ public:
     }
   }
 
-  // ===== TS WORKER API (NEW ARCHITECTURE with two-level sync) =====
+  // ===== TS WORKER API: open 按 (date), close 按 (asset, date) =====
 
-  // Thread-local state for ts_update hot path (initialized by ts_worker_init)
-  struct alignas(64) TSWorkerTLS {
-    std::vector<bool> asset_written; // [asset_id] → written flag
-    size_t worker_min;
-    bool initialized;
-    TSWorkerTLS() : worker_min(SIZE_MAX), initialized(false) {}
-  };
-  static inline thread_local TSWorkerTLS ts_tls_;
-
-  // MUST be called once at worker entry point (cold path)
-  // Resets thread-local state for this worker - handles thread reuse across compute runs
-  void ts_worker_init(int worker_id) const {
-    (void)worker_id; // worker_id encoded in thread, just for API clarity
-    ts_tls_.asset_written.assign(num_assets_, false);
-    ts_tls_.worker_min = SIZE_MAX;
-    ts_tls_.initialized = true;
-  }
-
-  // Update progress after writing to (asset_id, l0_time_index)
-  // Called by TS_WRITE_* macros or LimitOrderBook internally
-  // HOT PATH - no checks, assumes ts_worker_init() was called
-  void ts_update(const std::string &date, int worker_id, size_t asset_id, size_t l0_time_index) const {
-    Slot &slot = ts_get_slot(date, worker_id);
-
-    // Mark asset as written (O(1), cache-friendly)
-    if (!ts_tls_.asset_written[asset_id]) [[unlikely]] {
-      ts_tls_.asset_written[asset_id] = true;
-      assigned_assets_[worker_id].insert(asset_id); // Global record for ts_done (cold path)
+  // 非阻塞: 找到 / 分配本日 slot. 首个到达的 worker 分配 (FREE→BUSY), 其余
+  // 直接命中. 回填旧日期也走这里: 未计满的日子必为 BUSY, 直接命中, 不会重
+  // 分配. slot 在 flush 时已 reset (FREE 态不变量: 张量清零), 拿来即写.
+  // 池满返回空句柄 —— 调用方拿等待时间去干别的 (领跑者在池边领养回填).
+  Day ts_try_open(const std::string &date, int worker_id) {
+    assert(worker_id >= 0 && worker_id < static_cast<int>(num_ts_workers_));
+    std::unique_lock<std::mutex> lock(pool_mutex_);
+    // 本日已被其他 worker 打开 (领养回填的旧日期也从这里命中). 只匹配
+    // BUSY: 未计满的日子必为 BUSY, 已过 CS/IO 阶段的日子不可能再被打开;
+    // FLUSH 中的 slot date 正被 reset, 不可读.
+    for (size_t i = 0; i < pool_size_; ++i) {
+      Slot &s = pool_[i];
+      if (s.state.load(std::memory_order_acquire) == TensorState::BUSY && date == s.date)
+        return {&s, num_assets_};
     }
-
-    // Update per-asset write position (TS-local, no sync needed)
-    size_t new_pos = l0_time_index + 1;
-    slot.ts_write_pos[asset_id] = new_pos;
-
-    // Update worker_min (only if this asset affects the min)
-    size_t old_min = ts_tls_.worker_min;
-
-    // Optimization: skip update if current asset is not the bottleneck
-    // If new_pos > worker_min, this asset is ahead, min unchanged, no publish needed
-    if (new_pos <= old_min) {
-      // This asset is at or behind the min, need to rescan (TS-local read)
-      size_t new_min = SIZE_MAX;
-      for (size_t a : assigned_assets_[worker_id]) {
-        new_min = std::min(new_min, slot.ts_write_pos[a]);
+    for (size_t i = 0; i < pool_size_; ++i) {
+      Slot &s = pool_[i];
+      if (s.state.load(std::memory_order_acquire) == TensorState::FREE) {
+        snprintf(s.date, sizeof(s.date), "%s", date.c_str());
+        s.state.store(TensorState::BUSY, std::memory_order_release);
+        Logger::log("worker_" + std::to_string(worker_id), "ts_open: " + date + " → pool[" + std::to_string(i) + "]");
+        return {&s, num_assets_};
       }
-      ts_tls_.worker_min = new_min;
-      // Publish only when worker_min actually changed (TS→CS sync)
-      slot.ts_worker_state[worker_id].store(Slot::pack_worker_state(new_min, false), std::memory_order_release);
     }
-    // else: fast asset, doesn't affect worker_min, skip publish (huge optimization!)
+    return {};
   }
 
-  // Mark worker done for this date (API name from architecture doc)
-  void ts_done(const std::string &date, int worker_id) const {
-    Slot &slot = ts_get_slot(date, worker_id);
-    const size_t final_progress = MAX_ROWS_PER_LEVEL[0];
-
-    // Update TS-local metadata (not read by CS, no sync needed)
-    for (size_t a : assigned_assets_[worker_id]) {
-      slot.ts_write_pos[a] = final_progress;
+  // 阻塞版: 池满则等 IO 释放 —— TS 超前于 CS/IO 的唯一背压点.
+  // (主循环不用它 —— 等待时间要拿去领养, 见 sequential_worker; 回填与
+  // 不需要边等边干活的调用方用这里.)
+  Day ts_open(const std::string &date, int worker_id, const std::atomic<bool> &cancel_requested) {
+    for (int waited = 0;; ++waited) {
+      if (cancel_requested.load(std::memory_order_relaxed))
+        return {};
+      Day day = ts_try_open(date, worker_id);
+      if (day)
+        return day;
+      if (waited == 0)
+        Logger::log("worker_" + std::to_string(worker_id), "Pool exhausted, waiting...");
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
-
-    // Publish final worker state: min_pos and done flag (TS→CS sync point)
-    uint64_t old_state = slot.ts_worker_state[worker_id].load(std::memory_order_acquire);
-    assert(!Slot::unpack_done(old_state) && "TS worker already marked done");
-    slot.ts_worker_state[worker_id].store(Slot::pack_worker_state(final_progress, true), std::memory_order_release);
-
-    // Invalidate cache
-    ts_cache_[worker_id] = {"", SIZE_MAX, 0};
-
-    Logger::log("worker_" + std::to_string(worker_id), "ts_done: " + date);
   }
 
-  // ===== CS WORKER API (NEW ARCHITECTURE with O(W) scan) =====
+  // 一个 (asset, date) 写完. 计数攒齐全轴 (universe 子轴) 后 cs_open 放行;
+  // release 与 cs_open 的 acquire 配对, 保证张量写入对 CS 可见.
+  // 缺 binary 的 asset-day 也要计 (张量保持默认值), 由当时的处置权持有者计.
+  void ts_close(const Day &day) {
+    assert(day.slot);
+    const uint32_t prev = day.slot->assets_done.fetch_add(1, std::memory_order_release);
+    assert(prev < num_assets_ && "ts_close: 计数超过派活资产数 (重复计?)");
+    if (prev + 1 == num_assets_) {
+      ts_days_done_.fetch_add(1, std::memory_order_relaxed);
+      Logger::log("store", "ts_day_done: " + std::string(day.slot->date));
+    }
+  }
 
-  // Wait until time_index is ready (API name from architecture doc)
-  void cs_wait(const std::string &date, size_t l0_time_index) const {
-    // Step 1: Get Slot (with cache and epoch validation)
+  // Worker 自报已完成日数 (领养观测面, release 兼发布 core 构造/状态)
+  void ts_report_frontier(int worker_id, size_t days_done) {
+    assert(worker_id >= 0 && worker_id < static_cast<int>(num_ts_workers_));
+    ts_frontier_[worker_id].store(static_cast<uint32_t>(days_done), std::memory_order_release);
+  }
+
+  size_t ts_frontier(int worker_id) const {
+    assert(worker_id >= 0 && worker_id < static_cast<int>(num_ts_workers_));
+    return ts_frontier_[worker_id].load(std::memory_order_acquire);
+  }
+
+  // ===== CS WORKER API: 每 date 一对 open/close =====
+
+  // 按日门控: 阻塞至本日 slot 存在且 asset-day 计满. 返回后本日两层张量
+  // 整体可读 —— CS 内部不需要任何行级等待. 等待发生在日粒度, 轮询开销无所谓.
+  //
+  // 无锁 (与 io_try_flush 同姿态; 锁只属于 ts_open 的分配互斥):
+  //   date 在 ts_open 的 release store(BUSY) 之前写完, acquire 观察到 BUSY 即可读;
+  //   BUSY→DONE 只由本 CS 线程自己做 (cs_close), 不存在读期状态漂移.
+  Day cs_try_open(const std::string &date) {
+    for (size_t i = 0; i < pool_size_; ++i) {
+      Slot &s = pool_[i];
+      if (s.state.load(std::memory_order_acquire) == TensorState::BUSY && date == s.date &&
+          s.assets_done.load(std::memory_order_acquire) == num_assets_)
+        return {&s, num_assets_};
+    }
+    return {};
+  }
+
+  Day cs_open(const std::string &date) {
+    size_t backoff_us = 100;
+    Day day = cs_try_open(date);
+    while (!day) {
+      std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
+      backoff_us = std::min<size_t>(backoff_us * 2, 1000);
+      day = cs_try_open(date);
+    }
+    return day;
+  }
+
+  // CS 写完本日全部截面列, slot 交给 IO (BUSY→DONE)
+  void cs_close(const Day &day) {
+    assert(day.slot);
+    Logger::log("store", "cs_close: " + std::string(day.slot->date));
+    [[maybe_unused]] const TensorState prev = day.slot->state.exchange(TensorState::DONE, std::memory_order_acq_rel);
+    assert(prev == TensorState::BUSY && "cs_close: 状态机乱序");
+    cs_days_done_.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  // ===== IO WORKER API =====
+
+  // 摘一个 DONE slot 落盘, reset 后归还 (FREE). 返回本日落盘字节数 (header + payload), 0 = 暂无可刷.
+  // CAS 摘取 + reset 后 release 发布, 与 ts_open 的 acquire 配对 —— 全程无锁.
+  size_t io_try_flush() {
     Slot *slot = nullptr;
-    if (cs_cache_.date == date && cs_cache_.slot_idx < pool_size_) [[likely]] {
-      Slot &s = pool_[cs_cache_.slot_idx];
-      if (s.epoch.load(std::memory_order_acquire) == cs_cache_.epoch) {
-        slot = &s; // Cache hit
-      }
+    for (size_t i = 0; i < pool_size_ && !slot; ++i) {
+      TensorState expected = TensorState::DONE;
+      if (pool_[i].state.compare_exchange_strong(expected, TensorState::FLUSH, std::memory_order_acq_rel, std::memory_order_acquire))
+        slot = &pool_[i];
     }
+    if (!slot)
+      return 0;
 
-    if (!slot) {
-      // Wait for TS to allocate and publish BUSY state
-      while (!slot) {
-        {
-          std::lock_guard<std::mutex> lock(pool_mutex_);
-          auto it = date_to_slot_.find(date);
-          if (it != date_to_slot_.end()) {
-            size_t slot_idx = it->second;
-            Slot &s = pool_[slot_idx];
-            TensorState state = s.state.load(std::memory_order_acquire);
-            if (state == TensorState::BUSY || state == TensorState::DONE) {
-              slot = &s;
-              cs_cache_.date = date;
-              cs_cache_.slot_idx = slot_idx;
-              cs_cache_.epoch = s.epoch.load(std::memory_order_acquire);
-            }
-          }
-        }
-        if (!slot) {
-          std::this_thread::sleep_for(std::chrono::microseconds(100));
-        }
-      }
-    }
+    const std::string date(slot->date);
+    const size_t bytes = disk_write(date, slot);
+    assert(bytes > 0);
 
-    // Fast path: cs_read_pos cache (cs_read_pos = N means [0, N-1] verified, CS-local)
-    if (l0_time_index < slot->cs_read_pos) [[likely]] {
-      return;
-    }
-
-    // Slow path: scan ts_worker_min_pos (O(W) = O(10), not O(A) = O(1000))
-    size_t backoff_us = 1;
-    while (true) {
-      // Scan all workers for min_pos and check if all done (single pass optimization)
-      size_t min_pos = SIZE_MAX;
-      bool all_done = true;
-      for (size_t w = 0; w < num_ts_workers_; ++w) {
-        uint64_t state = slot->ts_worker_state[w].load(std::memory_order_acquire);
-        min_pos = std::min(min_pos, Slot::unpack_min_pos(state));
-        if (!Slot::unpack_done(state)) {
-          all_done = false;
-        }
-      }
-
-      // If min_pos > l0_time_index, time_index is ready
-      if (min_pos > l0_time_index) {
-        slot->cs_read_pos = min_pos; // Batch verify [0, min_pos), CS-local
-        return;
-      }
-
-      // If all TS workers done, no more progress expected
-      if (all_done) {
-        slot->cs_read_pos = MAX_ROWS_PER_LEVEL[0]; // Force all ready, CS-local
-        return;
-      }
-
-      // Exponential backoff
-      std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
-      backoff_us = std::min<size_t>(backoff_us * 2, 100);
-    }
-  }
-
-  // Mark CS done for this date (API name from architecture doc)
-  void cs_done(const std::string &date) const {
-    // Get Slot from cache
-    assert(cs_cache_.date == date && cs_cache_.slot_idx < pool_size_ && "CS cache mismatch");
-    Slot &slot = pool_[cs_cache_.slot_idx];
-
-    // Wait for all TS workers to finish
-    size_t backoff_us = 1;
-    while (true) {
-      bool all_done = true;
-      for (size_t w = 0; w < num_ts_workers_; ++w) {
-        uint64_t state = slot.ts_worker_state[w].load(std::memory_order_acquire);
-        if (!Slot::unpack_done(state)) {
-          all_done = false;
-          break;
-        }
-      }
-      if (all_done)
-        break;
-
-      std::this_thread::sleep_for(std::chrono::microseconds(backoff_us));
-      backoff_us = std::min<size_t>(backoff_us * 2, 100);
-    }
-
-    // Atomic state transition BUSY -> DONE
-    {
-      std::lock_guard<std::mutex> lock(pool_mutex_);
-      TensorState expected = TensorState::BUSY;
-      [[maybe_unused]] bool success = slot.state.compare_exchange_strong(expected, TensorState::DONE, std::memory_order_acq_rel, std::memory_order_acquire);
-      assert(success && "CS state transition failed");
-    }
-
-    // Invalidate cache
-    cs_cache_ = {"", SIZE_MAX, 0};
-
-    Logger::log("worker_" + std::to_string(cs_worker_id_), "cs_done: " + date);
-  }
-
-  // ===== IO WORKER API (NEW ARCHITECTURE with lock-free freelist) =====
-  bool io_try_flush_one() {
-    std::string date_to_flush;
-    size_t slot_idx = pool_size_;
-
-    // Atomically find and transition DONE → FLUSH
-    {
-      std::lock_guard<std::mutex> lock(pool_mutex_);
-      for (const auto &[date, idx] : date_to_slot_) {
-        TensorState expected = TensorState::DONE;
-        if (pool_[idx].state.compare_exchange_strong(expected, TensorState::FLUSH, std::memory_order_acq_rel, std::memory_order_acquire)) {
-          date_to_flush = date;
-          slot_idx = idx;
-          break;
-        }
-      }
-    }
-
-    if (slot_idx >= pool_size_) {
-      return false;
-    }
-
-    Slot &slot = pool_[slot_idx];
-
-    // Copy date before writing (slot may be recycled)
-    char date_copy[16];
-    snprintf(date_copy, sizeof(date_copy), "%s", slot.date);
-
-    // Synchronous write + immediate flush (blocks until disk write completes)
-    disk_write(date_copy, &slot);
-
-    // Reset after write completes
-    slot.reset(num_assets_, num_ts_workers_);
-    slot.needs_reset = false;
-
-    // Clean up: erase mapping, invalidate epoch, recycle slot
-    {
-      std::lock_guard<std::mutex> lock(pool_mutex_);
-      date_to_slot_.erase(date_copy);
-
-      // Invalidate epoch (makes all cached references stale)
-      slot.epoch.fetch_add(1, std::memory_order_acq_rel);
-
-      // Transition to FREE and push to freelist
-      slot.state.store(TensorState::FREE, std::memory_order_release);
-      freelist_push(slot_idx);
-    }
-
-    Logger::log("worker_" + std::to_string(io_worker_id_), "io_try_flush_one: " + std::string(date_copy) + " complete");
-    return true;
+    slot->reset(num_assets_); // 清张量 + date + 计数: FREE 态不变量
+    slot->state.store(TensorState::FREE, std::memory_order_release);
+    Logger::log("store", "io_flush: " + date + " complete");
+    return bytes;
   }
 
   // ===== QUERY API =====
-  size_t query_F(size_t level_idx) const { return FIELDS_PER_LEVEL[level_idx]; }
   size_t query_A() const { return num_assets_; }
-  size_t query_T(size_t level_idx) const { return MAX_ROWS_PER_LEVEL[level_idx]; }
-  int query_cs_worker_id() const { return cs_worker_id_; }
-  int query_io_worker_id() const { return io_worker_id_; }
-
-  // ===== MACRO SUPPORT API (used by TS_WRITE_*/CS_READ_ALL/CS_WRITE_ALL) =====
-  // TS worker get: cached with epoch validation, allocates on demand
-  [[gnu::hot, gnu::always_inline]]
-  inline Slot &ts_get_slot(const std::string &date, int worker_id) const {
-    assert(worker_id >= 0 && worker_id < static_cast<int>(num_ts_workers_));
-
-    // Fast path: cache hit with epoch validation
-    if (ts_cache_[worker_id].date == date && ts_cache_[worker_id].slot_idx < pool_size_) [[likely]] {
-      Slot &s = pool_[ts_cache_[worker_id].slot_idx];
-      if (s.epoch.load(std::memory_order_acquire) == ts_cache_[worker_id].epoch) {
-        return s;
-      }
-    }
-
-    // Slow path: cache miss or epoch mismatch, need allocation
-    return slot_get_ts_slow(date, worker_id);
-  }
-
-  // CS worker get: use cached slot (set by cs_wait)
-  [[gnu::hot, gnu::always_inline]]
-  inline Slot &cs_get_slot(const std::string &date) const {
-    // Fast path: cache hit with epoch validation
-    if (cs_cache_.date == date && cs_cache_.slot_idx < pool_size_) [[likely]] {
-      Slot &s = pool_[cs_cache_.slot_idx];
-      if (s.epoch.load(std::memory_order_acquire) == cs_cache_.epoch) {
-        return s;
-      }
-    }
-
-    // Slow path: cache miss or epoch mismatch
-    std::lock_guard<std::mutex> lock(pool_mutex_);
-    auto it = date_to_slot_.find(date);
-    assert(it != date_to_slot_.end() && "CS accessing non-existent date");
-
-    size_t slot_idx = it->second;
-    Slot &s = pool_[slot_idx];
-    [[maybe_unused]] TensorState state = s.state.load(std::memory_order_acquire);
-    assert((state == TensorState::BUSY || state == TensorState::DONE) && "CS accessing wrong state");
-
-    cs_cache_.date = date;
-    cs_cache_.slot_idx = slot_idx;
-    cs_cache_.epoch = s.epoch.load(std::memory_order_acquire);
-
-    return s;
-  }
+  size_t query_slots() const { return pool_size_; }
+  size_t query_ts_workers() const { return num_ts_workers_; }
+  size_t query_ts_days_done() const { return ts_days_done_.load(std::memory_order_relaxed); } // asset-day 计满的日数
+  size_t query_cs_days_done() const { return cs_days_done_.load(std::memory_order_relaxed); }
 
 private:
-  // ===== INTERNAL HELPERS =====
-
-  // Freelist management
-  int freelist_pop() const {
-    if (free_list_.empty()) {
-      return -1;
-    }
-    int slot_idx = free_list_.back();
-    free_list_.pop_back();
-    return slot_idx;
-  }
-
-  void freelist_push(int slot_idx) const {
-    free_list_.push_back(slot_idx);
-  }
-
-  // Slot management
-  void slot_alloc_locked(const std::string &date, int worker_id, int wait_count = 0) const {
-    constexpr int RETRY_MS = 10;
-
-    if (date_to_slot_.find(date) != date_to_slot_.end()) {
-      return;
-    }
-
-    int slot_idx = freelist_pop();
-
-    if (slot_idx < 0) {
-      if (wait_count == 0) {
-        Logger::log("worker_" + std::to_string(worker_id), "Pool exhausted, waiting...");
-      }
-      pool_mutex_.unlock();
-      std::this_thread::sleep_for(std::chrono::milliseconds(RETRY_MS));
-      pool_mutex_.lock();
-      return slot_alloc_locked(date, worker_id, wait_count + 1);
-    }
-
-    if (wait_count > 0) {
-      int wait_ms = wait_count * RETRY_MS;
-      Logger::log("worker_" + std::to_string(worker_id), "Pool slot available, resuming... (waited " + std::to_string(wait_ms) + "ms)");
-    }
-
-    Slot &s = pool_[slot_idx];
-
-    s.epoch.fetch_add(1, std::memory_order_acq_rel);
-    s.state.store(TensorState::INIT, std::memory_order_release);
-    date_to_slot_[date] = slot_idx;
-
-    Logger::log("worker_" + std::to_string(worker_id), "Bound " + date + " to pool[" + std::to_string(slot_idx) + "]");
-
-    pool_mutex_.unlock();
-
-    if (s.needs_reset) {
-      s.reset(num_assets_, num_ts_workers_);
-      Logger::log("worker_" + std::to_string(worker_id), "Pool[" + std::to_string(slot_idx) + "] reset complete");
-    } else {
-      Logger::log("worker_" + std::to_string(worker_id), "Pool[" + std::to_string(slot_idx) + "] skip reset (async)");
-    }
-
-    snprintf(s.date, sizeof(s.date), "%s", date.c_str());
-    s.needs_reset = true;
-
-    s.state.store(TensorState::BUSY, std::memory_order_release);
-    Logger::log("worker_" + std::to_string(worker_id), "Published " + date + " to pool[" + std::to_string(slot_idx) + "] (BUSY)");
-
-    pool_mutex_.lock();
-  }
-
-  [[gnu::cold, gnu::noinline]]
-  Slot &slot_get_ts_slow(const std::string &date, int worker_id) const {
-    pool_mutex_.lock();
-
-    auto it = date_to_slot_.find(date);
-    if (it != date_to_slot_.end()) {
-      size_t slot_idx = it->second;
-      Slot &s = pool_[slot_idx];
-      TensorState state = s.state.load(std::memory_order_acquire);
-
-      if (state == TensorState::INIT) {
-        pool_mutex_.unlock();
-        std::this_thread::sleep_for(std::chrono::microseconds(10));
-        return slot_get_ts_slow(date, worker_id);
-      }
-
-      ts_cache_[worker_id].date = date;
-      ts_cache_[worker_id].slot_idx = slot_idx;
-      ts_cache_[worker_id].epoch = s.epoch.load(std::memory_order_acquire);
-      pool_mutex_.unlock();
-      return s;
-    }
-
-    slot_alloc_locked(date, worker_id);
-
-    it = date_to_slot_.find(date);
-    assert(it != date_to_slot_.end());
-    size_t slot_idx = it->second;
-    Slot &s = pool_[slot_idx];
-
-    TensorState state = s.state.load(std::memory_order_acquire);
-    if (state == TensorState::INIT) {
-      pool_mutex_.unlock();
-      std::this_thread::sleep_for(std::chrono::microseconds(10));
-      return slot_get_ts_slow(date, worker_id);
-    }
-
-    ts_cache_[worker_id].date = date;
-    ts_cache_[worker_id].slot_idx = slot_idx;
-    ts_cache_[worker_id].epoch = s.epoch.load(std::memory_order_acquire);
-    pool_mutex_.unlock();
-    return s;
-  }
-
   // Write file with header + compressed data
   //
-  // header[3] = A 轴前缀指纹 (AssetAxis::hash_at(A)): 列 → 资产的映射不存在
-  // 文件里, 全靠 A 轴顺序. 存下指纹后, 读文件时 O(1) 就能确认"该文件的列序与
-  // 当前注册表前 A 条一致"; 轴 append-only, 所以追加新资产不会动历史文件的
-  // 指纹. 热路径 (解压/索引) 不受影响.
-  void write_file_with_header(const std::string &filepath, size_t T, size_t F, size_t A,
-                              const void *raw_data, size_t raw_size) {
-    const size_t header_size = 4 * sizeof(size_t);
-    const size_t compressed_bound = ZstdHelper::compress_bound(raw_size);
-    const size_t buffer_size = header_size + compressed_bound;
+  // header[3] = universe 子轴指纹 (UniverseAxis::hash): 列 → 资产的映射不存在
+  // 文件里, 全靠子轴顺序 (universe 名单 → 全局轴下标升序). 读端从同一 config
+  // 推导同一子轴, O(1) 比对即确认列序一致; universe == "all" 时值等于全局轴
+  // 前缀 hash (hash_at(A)). 热路径 (解压/索引) 不受影响.
+  //
+  // header[4] = 字段表指纹 (LEVELS[lvl].fingerprint): 字段表
+  // 增删改列即变, 读旧文件断言失败而不是静默错位.
+  // 返回文件字节数 (header + payload)
+  size_t write_file_with_header(const std::string &filepath, size_t T, size_t F, size_t A,
+                                uint64_t table_fp, const void *raw_data, size_t raw_size) {
+    const size_t header[FEATURE_FILE_HEADER_WORDS] = {T, F, A, static_cast<size_t>(axis_hash_), static_cast<size_t>(table_fp)};
 
-    std::vector<uint8_t> buffer(buffer_size);
-    size_t *header = reinterpret_cast<size_t *>(buffer.data());
-    header[0] = T;
-    header[1] = F;
-    header[2] = A;
-    header[3] = static_cast<size_t>(axis_hash_);
+    // 原子发布: 写 .tmp 再同目录 rename (POSIX 原子) —— 半写文件不可能以正式名
+    // 存在. disk_write 按层序落盘, 最后一层的最后一列文件因此兼任本日 commit 标记
+    // (FeatureRead::has_date 的判据): 它在则全日齐备, 中断只留 .tmp 残片.
+    const std::string tmp_path = filepath + ".tmp";
+    size_t payload = raw_size;
+    {
+      std::ofstream file(tmp_path, std::ios::binary);
+      assert(file.is_open());
+      file.write(reinterpret_cast<const char *>(header), sizeof(header));
 
-    size_t compressed_size = ZstdHelper::compress_to_buffer(raw_data, raw_size,
-                                                            buffer.data() + header_size,
-                                                            compressed_bound);
-    const size_t final_size = header_size + compressed_size;
-
-#ifdef _WIN32
-    // Fast write with pre-allocation
-    HANDLE hFile = CreateFileA(filepath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
-    assert(hFile != INVALID_HANDLE_VALUE);
-
-    LARGE_INTEGER file_size;
-    file_size.QuadPart = final_size;
-    BOOL result = SetFilePointerEx(hFile, file_size, NULL, FILE_BEGIN);
-    assert(result);
-    result = SetEndOfFile(hFile);
-    assert(result);
-
-    LARGE_INTEGER zero = {{0}};
-    result = SetFilePointerEx(hFile, zero, NULL, FILE_BEGIN);
-    assert(result);
-
-    const size_t WRITE_CHUNK = 4 * 1024 * 1024;
-    size_t remaining = final_size;
-    const char *current = reinterpret_cast<const char *>(buffer.data());
-
-    while (remaining > 0) {
-      DWORD to_write = (remaining > WRITE_CHUNK) ? static_cast<DWORD>(WRITE_CHUNK) : static_cast<DWORD>(remaining);
-      DWORD written;
-      result = WriteFile(hFile, current, to_write, &written, NULL);
-      assert(result && written == to_write);
-      current += written;
-      remaining -= written;
+      if constexpr (!CODEC_ENABLED) {
+        // 无编码: 张量直写, 不过中转缓冲
+        file.write(reinterpret_cast<const char *>(raw_data), raw_size);
+      } else {
+        const size_t cap = FeatureCodec::bound(raw_size);
+        io_buf_.resize(cap); // 复用容量, 稳态零分配
+        payload = FeatureCodec::encode(raw_data, raw_size, io_buf_.data(), cap);
+        file.write(reinterpret_cast<const char *>(io_buf_.data()), payload);
+      }
+      assert(file.good());
     }
-
-    CloseHandle(hFile);
-#else
-    // Use standard C++ file I/O for cross-platform compatibility
-    std::ofstream file(filepath, std::ios::binary);
-    assert(file.is_open());
-
-    file.write(reinterpret_cast<const char *>(buffer.data()), final_size);
-    assert(file.good());
-    file.close();
-#endif
+    std::filesystem::rename(tmp_path, filepath);
+    return sizeof(header) + payload;
   }
 
-  void disk_write(const std::string &date_str, Slot *slot) {
+  // 返回本日落盘总字节数
+  size_t disk_write(const std::string &date_str, Slot *slot) {
     assert(slot && date_str.size() == 8);
 
     auto t_start = std::chrono::high_resolution_clock::now();
-    Logger::log("worker_" + std::to_string(io_worker_id_), "disk_write: START " + date_str);
+    Logger::log("store", "disk_write: START " + date_str);
 
-    std::string out_dir = output_dir_ + "/" + date_str.substr(0, 4) + "/" +
-                          date_str.substr(4, 2) + "/" + date_str.substr(6, 2);
+    const std::string out_dir = feature_day_dir(output_dir_, date_str);
 
     auto t_before_mkdir = std::chrono::high_resolution_clock::now();
     std::filesystem::create_directories(out_dir);
     auto t_after_mkdir = std::chrono::high_resolution_clock::now();
 
-    const size_t T[2] = {MAX_ROWS_PER_LEVEL[0], MAX_ROWS_PER_LEVEL[1]};
-    const size_t F[2] = {FIELDS_PER_LEVEL[0], FIELDS_PER_LEVEL[1]};
     const size_t A = num_assets_;
-
-    // L0: columnar (extract each feature column)
-    for (size_t f = 0; f < F[0]; ++f) {
-      const size_t col_elements = T[0] * A;
-      std::vector<feature_storage_t> column(col_elements);
-
-      const feature_storage_t *src = slot->data[0];
-      for (size_t t = 0; t < T[0]; ++t) {
-        std::memcpy(&column[t * A], &src[(t * F[0] + f) * A], A * sizeof(feature_storage_t));
+    size_t bytes = 0;
+    for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
+      const auto &L = LEVELS[lvl];
+      if (L.columnar) {
+        // 逐列: 抽出每列 [T][A] 单独落盘 (Dist 按列选读)
+        io_column_.resize(L.rows * A); // 复用容量, 稳态零分配
+        for (size_t f = 0; f < L.width; ++f) {
+          for (size_t t = 0; t < L.rows; ++t)
+            std::memcpy(&io_column_[t * A], &slot->data[lvl][(t * L.width + f) * A], A * sizeof(feature_storage_t));
+          if (L.xor_delta)
+            xor_delta_encode(io_column_.data(), L.rows, A);
+          bytes += write_file_with_header(feature_column_file(out_dir, lvl, f), L.rows, 1, A, L.fingerprint, io_column_.data(), io_column_.size() * sizeof(feature_storage_t));
+        }
+      } else {
+        // 整层文件就地差分: slot 落盘后随即 reset (memset), 破坏张量无妨
+        if (L.xor_delta)
+          xor_delta_encode(slot->data[lvl], L.rows, L.width * A);
+        bytes += write_file_with_header(feature_file(out_dir, lvl), L.rows, L.width, A, L.fingerprint, slot->data[lvl], level_bytes(lvl, A));
       }
-
-      write_file_with_header(out_dir + "/features_L0_f" + std::to_string(f) + ".zst",
-                             T[0], 1, A, column.data(), col_elements * sizeof(feature_storage_t));
-    }
-
-    // L1: write entire level
-    for (size_t lvl = 1; lvl < 2; ++lvl) {
-      const size_t total_bytes = T[lvl] * F[lvl] * A * sizeof(feature_storage_t);
-      write_file_with_header(out_dir + "/features_L" + std::to_string(lvl) + ".zst",
-                             T[lvl], F[lvl], A, slot->data[lvl], total_bytes);
-    }
-
-    // Depth (分钟频)
-    {
-      const size_t total_bytes = DEPTH_ROWS * DEPTH_TOTAL_WIDTH * A * sizeof(feature_storage_t);
-      write_file_with_header(out_dir + "/depth.zst", DEPTH_ROWS, DEPTH_TOTAL_WIDTH, A,
-                             slot->depth_data, total_bytes);
     }
 
     auto t_end = std::chrono::high_resolution_clock::now();
@@ -896,179 +489,88 @@ private:
     auto write_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_after_mkdir).count();
     auto total_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t_end - t_start).count();
 
-    Logger::log("worker_" + std::to_string(io_worker_id_),
+    Logger::log("store",
                 "disk_write: END " + date_str + " [mkdir:" + std::to_string(mkdir_ms) +
                     "ms write:" + std::to_string(write_ms) + "ms total:" + std::to_string(total_ms) + "ms]");
-  }
-
-public:
-  // ===== DEBUG API =====
-
-  void dbg_dump(const std::string &date, int worker_id) const {
-    std::lock_guard<std::mutex> lock(pool_mutex_);
-
-    std::string msg;
-
-    // Line 1: Pool status (condensed)
-    msg += "Pool[" + std::to_string(pool_size_) + "/" + std::to_string(date_to_slot_.size()) + "]: ";
-    for (const auto &[d, slot_idx] : date_to_slot_) {
-      char state_char = '?';
-      switch (pool_[slot_idx].state.load(std::memory_order_acquire)) {
-      case TensorState::FREE:
-        state_char = 'F';
-        break;
-      case TensorState::INIT:
-        state_char = 'I';
-        break;
-      case TensorState::BUSY:
-        state_char = 'B';
-        break;
-      case TensorState::DONE:
-        state_char = 'D';
-        break;
-      case TensorState::FLUSH:
-        state_char = 'X';
-        break;
-      }
-      msg += d + "[" + std::to_string(slot_idx) + ":" + state_char + "] ";
-    }
-    msg += "\n";
-
-    // Line 2: Worker min_pos for specified date
-    auto it = date_to_slot_.find(date);
-    if (it != date_to_slot_.end()) {
-      size_t slot_idx = it->second;
-      Slot &slot = pool_[slot_idx];
-
-      msg += date + " worker_min: ";
-      for (size_t w = 0; w < num_ts_workers_; ++w) {
-        uint64_t state = slot.ts_worker_state[w].load(std::memory_order_acquire);
-        size_t min_pos = Slot::unpack_min_pos(state);
-        bool done = Slot::unpack_done(state);
-        msg += std::to_string(min_pos) + (done ? "✓" : "");
-        if (w + 1 < num_ts_workers_)
-          msg += ",";
-      }
-    } else {
-      msg += date + " not found in pool";
-    }
-
-    Logger::log("worker_" + std::to_string(worker_id), msg);
+    return bytes;
   }
 };
 
 // ============================================================================
-// PUBLIC API - 4 macros, only use field enums, 100% static compilation
+// 写回 / 截面读写 API (fstore 命名空间): 层是模板参数 (0/1 = L0/L1),
+// 字段用 <LVL>_Field 枚举; 布局常量一律取 constexpr LEVELS[LVL] (单一事实源),
+// 常量下标下定址照样编译期折叠. 数据面走日句柄 (Day, 由 ts_open / cs_open
+// 定址一次), 每次调用只剩指针算术.
+//   ts_write<L>(day, t, field, a, value)               单值
+//   ts_write_range<L>(day, t, f_begin, f_end, a, src)  字段闭区间 (可含宽字段) 按偏移连续写 src
+//   ts_write_row<L>(day, t, a, dag)                    按字段表 SRC 列写一行全部 OP 列
+//   cs_col<L>(day, t, field)                           某列 t 时刻全部资产的连续段 (CS 读源列 / 就地写目标列)
+//   OP(node[, port], Tf, Method) → ts::Tf::apply(dag.node.last(port)); CS/LABEL/FLAG/META 不在 row 写
 // ============================================================================
-// TS_WRITE_SINGLE(store, date, lvl, t, field_enum, asset, value, worker_id)
-// TS_WRITE_FEATURES(store, date, lvl, t, asset, f_start, f_end, src, worker_id)
-// CS_READ_ALL(store, date, lvl, t, field_enum)
-// CS_WRITE_ALL(store, date, lvl, t, field_enum, src, count)
-//
-// Usage: Pass field enum directly (e.g., L0_FieldOffset::_data_valid)
-//        lvl must be literal 0, 1, or 2 for static compilation
-// ============================================================================
+namespace fstore {
 
-// TS_WRITE_SINGLE: Write single field for one asset
-#define TS_WRITE_SINGLE(store, date, lvl, t, field_enum, a, value, worker_id) \
-  do {                                                                        \
-    auto &_slot = (store)->ts_get_slot(date, worker_id);                      \
-    assert(_slot.data[lvl] && "data[lvl] is null");                           \
-    const size_t _F = (store)->query_F(lvl);                                  \
-    const size_t _A = (store)->query_A();                                     \
-    [[maybe_unused]] const size_t _T = (store)->query_T(lvl);                 \
-    const size_t _f = L##lvl##_FIELD_OFFSETS[field_enum];                     \
-    assert((t) < _T && "time index out of bounds");                           \
-    assert(_f < _F && "feature index out of bounds");                         \
-    assert((a) < _A && "asset index out of bounds");                          \
-    const size_t _idx = ((t) * _F + _f) * _A + (a);                           \
-    _slot.data[lvl][_idx] = (value);                                          \
-  } while (0)
+// 唯一真正需要逐层宏展开的东西: 按字段表 SRC 列写一行全部 OP 列
+template <size_t LVL>
+struct RowWriter;
+#define STORE_ROW_WRITER(name, num, fields, rows, psd, columnar, xor_delta)                                                  \
+  template <>                                                                                                                \
+  struct RowWriter<num> {                                                                                                    \
+    template <class DAG>                                                                                                     \
+    [[gnu::always_inline]] static inline void write_row(feature_storage_t *row, size_t A, [[maybe_unused]] const DAG &dag) { \
+      namespace FO = name##_Field;                                                                                           \
+      [[maybe_unused]] constexpr const auto &OFFS = name##_FIELD_OFFSETS;                                                    \
+      fields(STORE_ROW_ONE)                                                                                                  \
+    }                                                                                                                        \
+  };
 
-// TS_WRITE_FEATURES: Write field range [f_start_enum, f_end_enum] for one asset (closed interval)
-// Pass enums directly, macro converts to offsets via L##lvl##_FIELD_OFFSETS
-#define TS_WRITE_FEATURES(store, date, lvl, t, a, f_start_enum, f_end_enum, src, worker_id) \
-  do {                                                                                      \
-    auto &_slot = (store)->ts_get_slot(date, worker_id);                                    \
-    assert(_slot.data[lvl] && "data[lvl] is null");                                         \
-    const size_t _F = (store)->query_F(lvl);                                                \
-    const size_t _A = (store)->query_A();                                                   \
-    [[maybe_unused]] const size_t _T = (store)->query_T(lvl);                               \
-    const size_t _f_start = L##lvl##_FIELD_OFFSETS[f_start_enum];                           \
-    const size_t _f_end = L##lvl##_FIELD_OFFSETS[f_end_enum];                               \
-    assert((t) < _T && "time index out of bounds");                                         \
-    assert((a) < _A && "asset index out of bounds");                                        \
-    assert(_f_start <= _f_end && "invalid feature range");                                  \
-    assert(_f_end < _F && "feature end out of bounds");                                     \
-    for (size_t _f = _f_start; _f <= _f_end; ++_f) {                                        \
-      const size_t _idx = ((t) * _F + _f) * _A + (a);                                       \
-      _slot.data[lvl][_idx] = (src)[_f - _f_start];                                         \
-    }                                                                                       \
-  } while (0)
+// OP(node, Tf, Method) / OP(node, port, Tf, Method): 落盘值 = ts::Tf::apply(节点输出). Method 占位未接入 (Method/TS.hpp ★)
+#define STORE_ROW_OP_3(node, tf, m) ts::tf::apply(dag.node.last())
+#define STORE_ROW_OP_4(node, port, tf, m) ts::tf::apply(dag.node.last(dag.node.port))
+#define STORE_ROW_OP(code, ...) row[OFFS[FO::code] * A] = SRC_OP_PICK(__VA_ARGS__, STORE_ROW_OP_4, STORE_ROW_OP_3, , )(__VA_ARGS__);
+#define STORE_ROW_CS(code, ...)
+#define STORE_ROW_LABEL(code)
+#define STORE_ROW_FLAG(code)
+#define STORE_ROW_ONE(code, c1, c2, en, cn, desc, formula, src) SRC_DISPATCH(STORE_ROW, code, src)
 
-// DEPTH_WRITE_SINGLE: Write single depth field (similar to TS_WRITE_SINGLE but for depth store)
-#define DEPTH_WRITE_SINGLE(store, date, t, field_enum, a, value, worker_id) \
-  do {                                                                      \
-    auto &_slot = (store)->ts_get_slot(date, worker_id);                    \
-    assert(_slot.depth_data && "depth_data is null");                       \
-    const size_t _F = DEPTH_TOTAL_WIDTH;                                    \
-    const size_t _A = (store)->query_A();                                   \
-    [[maybe_unused]] const size_t _T = DEPTH_ROWS;                          \
-    const size_t _f = DEPTH_FIELD_OFFSETS[field_enum];                      \
-    assert((t) < _T && "time index out of bounds");                         \
-    assert(_f < _F && "feature index out of bounds");                       \
-    assert((a) < _A && "asset index out of bounds");                        \
-    const size_t _idx = ((t) * _F + _f) * _A + (a);                         \
-    _slot.depth_data[_idx] = (value);                                       \
-  } while (0)
+ALL_LEVELS(STORE_ROW_WRITER)
+#undef STORE_ROW_WRITER
 
-// DEPTH_WRITE_FEATURES: Write depth data [f_start_enum, f_end_enum] (closed interval)
-#define DEPTH_WRITE_FEATURES(store, date, t, a, f_start_enum, f_end_enum, src, worker_id) \
-  do {                                                                                    \
-    auto &_slot = (store)->ts_get_slot(date, worker_id);                                  \
-    assert(_slot.depth_data && "depth_data is null");                                     \
-    const size_t _F = DEPTH_TOTAL_WIDTH;                                                  \
-    const size_t _A = (store)->query_A();                                                 \
-    [[maybe_unused]] const size_t _T = DEPTH_ROWS;                                        \
-    const size_t _f_start = DEPTH_FIELD_OFFSETS[f_start_enum];                            \
-    const size_t _f_end = DEPTH_FIELD_OFFSETS[f_end_enum];                                \
-    assert((t) < _T && "time index out of bounds");                                       \
-    assert((a) < _A && "asset index out of bounds");                                      \
-    assert(_f_start <= _f_end && "invalid feature range");                                \
-    assert(_f_end < _F && "feature end out of bounds");                                   \
-    for (size_t _f = _f_start; _f <= _f_end; ++_f) {                                      \
-      const size_t _idx = ((t) * _F + _f) * _A + (a);                                     \
-      _slot.depth_data[_idx] = (src)[_f - _f_start];                                      \
-    }                                                                                     \
-  } while (0)
+template <size_t LVL>
+[[gnu::always_inline]] inline feature_storage_t *ts_row(const GlobalFeatureStore::Day &d, size_t t, size_t a) {
+  assert(d.slot && d.slot->data[LVL] && "ts_row: day not open");
+  assert(t < LEVELS[LVL].rows && "time index out of bounds");
+  assert(a < d.A && "asset index out of bounds");
+  return d.slot->data[LVL] + (t * LEVELS[LVL].width) * d.A + a;
+}
 
-// CS_READ_ALL: Read all assets for one field → returns _Float16*
-#define CS_READ_ALL(store, date, lvl, t, field_enum)          \
-  [&]() -> feature_storage_t * {                              \
-    auto &_slot = (store)->cs_get_slot(date);                 \
-    assert(_slot.data[lvl] && "data[lvl] is null");           \
-    const size_t _F = (store)->query_F(lvl);                  \
-    const size_t _A = (store)->query_A();                     \
-    [[maybe_unused]] const size_t _T = (store)->query_T(lvl); \
-    const size_t _f = L##lvl##_FIELD_OFFSETS[field_enum];     \
-    assert((t) < _T && "time index out of bounds");           \
-    assert(_f < _F && "feature index out of bounds");         \
-    const size_t _offset = ((t) * _F + _f) * _A;              \
-    return _slot.data[lvl] + _offset;                         \
-  }()
+template <size_t LVL>
+[[gnu::always_inline]] inline void ts_write(const GlobalFeatureStore::Day &d, size_t t, size_t field, size_t a, float value) {
+  ts_row<LVL>(d, t, a)[LEVELS[LVL].offsets[field] * d.A] = value;
+}
 
-// CS_WRITE_ALL: Write all assets for one field
-#define CS_WRITE_ALL(store, date, lvl, t, field_enum, src, count)                       \
-  do {                                                                                  \
-    auto &_slot = (store)->cs_get_slot(date);                                           \
-    assert(_slot.data[lvl] && "data[lvl] is null");                                     \
-    const size_t _F = (store)->query_F(lvl);                                            \
-    const size_t _A = (store)->query_A();                                               \
-    [[maybe_unused]] const size_t _T = (store)->query_T(lvl);                           \
-    const size_t _f = L##lvl##_FIELD_OFFSETS[field_enum];                               \
-    assert((t) < _T && "time index out of bounds");                                     \
-    assert(_f < _F && "feature index out of bounds");                                   \
-    assert((count) <= _A && "count exceeds num_assets");                                \
-    const size_t _offset = ((t) * _F + _f) * _A;                                        \
-    std::memcpy(_slot.data[lvl] + _offset, (src), (count) * sizeof(feature_storage_t)); \
-  } while (0)
+// 字段闭区间 [f_begin, f_end] (可含宽字段) 按偏移连续写 src[0 .. span), span = 区间总宽
+template <size_t LVL>
+[[gnu::always_inline]] inline void ts_write_range(const GlobalFeatureStore::Day &d, size_t t, size_t f_begin, size_t f_end, size_t a, const float *src) {
+  assert(f_begin <= f_end && "invalid field range");
+  feature_storage_t *row = ts_row<LVL>(d, t, a);
+  const size_t o_begin = LEVELS[LVL].offsets[f_begin], o_end = LEVELS[LVL].offsets[f_end] + LEVELS[LVL].fields[f_end].width;
+  for (size_t o = o_begin; o < o_end; ++o)
+    row[o * d.A] = src[o - o_begin];
+}
+
+template <size_t LVL, class DAG>
+[[gnu::always_inline]] inline void ts_write_row(const GlobalFeatureStore::Day &d, size_t t, size_t a, const DAG &dag) {
+  RowWriter<LVL>::write_row(ts_row<LVL>(d, t, a), d.A, dag);
+}
+
+// CS worker: 某层某列在 t 时刻全部资产的连续段 (A 个). 读源列和就地写目标列
+// 都是它 —— 与 TS 侧同构, 定址编译期
+template <size_t LVL>
+[[gnu::always_inline]] inline feature_storage_t *cs_col(const GlobalFeatureStore::Day &d, size_t t, size_t field) {
+  assert(d.slot && d.slot->data[LVL] && "cs_col: day not open");
+  assert(t < LEVELS[LVL].rows && "time index out of bounds");
+  assert(field < LEVELS[LVL].field_count && "field index out of bounds");
+  return d.slot->data[LVL] + (t * LEVELS[LVL].width + LEVELS[LVL].offsets[field]) * d.A;
+}
+
+} // namespace fstore

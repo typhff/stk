@@ -1,7 +1,14 @@
 #pragma once
 
-#include "features/FeaturesDefine.hpp"
+#include "features/Backend/FeatureLevels.hpp" // LEVEL_COUNT / FieldInfo (稳定层, 不依赖字段表)
+#include "features/FeaturesDefine.hpp"        // FeatureDataType / EnumStr
+#include "features/Method/CS.hpp"             // CS 行 Tf / Method (GUI "CS Norm" 列)
+#include "features/Method/TS.hpp"             // TS 行 Tf / Method (GUI "TS Norm" 列)
+#include <array>
 #include <set>
+#include <span>
+#include <string>
+#include <string_view>
 #include <vector>
 
 // ============================================================================
@@ -10,40 +17,46 @@
 
 struct FeatureMetadata {
   const char *code;          // tick_ret_z
-  uint8_t width;             // 1 or LOB_DEPTH
-  L2::ValidType valid_type;  // ALL/DATA/DEPTH (valid粒度)
-  FeatureDataType data_type; // TS/CS/LB/SH/META
-  FeatureCategoryL1 cat_l1;  // MOMENTUM, IMBALANCE, etc.
-  FeatureCategoryL2 cat_l2;  // NORMALIZED, OSCILLATOR, etc.
-  NormMethod norm_method;    // ZSCORE, CLIP, etc.
-  const char *psd;           // "100/00/00" - Power Spectral Density
-  const char *formula;       // "(r-μ)/σ, W=50"
-  const char *name_en;       // "Tick Return Z-score"
-  const char *name_cn;       // "微小对数收益"
-  const char *description;   // "滚动窗口标准化..."
-  uint8_t level;             // 0=L0, 1=L1
+  uint8_t width;             // 1 (由 SRC 推出)
+  L2::ValidType valid_type;  // ALL/DATA/DEPTH (由 SRC / 节点 flush 域推出)
+  FeatureDataType data_type; // TS/CS/LB/META (由 SRC 列推出)
+  const char *cat_l1;        // Operator/TS/<dir> or Operator/CS/<dir>
+  const char *cat_l2;        // FIELDS row token (AUTO = GUI 值域自动探测; 其他 = 人工覆盖), generated into FeatureCategoryL2_ALL
+  ts::TfId ts_tf;            // 由 SRC 推出: OP(..., Tf, Method) → 时序归一化 (Tf 已落盘套用, Method 占位); 非 OP 行 None
+  ts::MethodId ts_method;
+  cs::TfId cs_tf; // 由 SRC 推出: CS(..., Tf, Method) → 截面归一化; 非 CS 行 None
+  cs::MethodId cs_method;
+  const char *formula;     // "(r-μ)/σ, W=50"
+  const char *name_en;     // "Tick Return Z-score"
+  const char *name_cn;     // "微小对数收益"
+  const char *description; // "滚动窗口标准化..."
+  uint8_t level;           // 0=L0, 1=L1
 };
 
 // ============================================================================
-// Compile-time Metadata Generation from FeaturesDefine.hpp
+// 字段表元数据的运行时入口 (定义在 src/features/FeatureMeta.cpp — 唯一依赖生成字段表
+// 的元数据 TU; 本头保持稳定, 增删改特征不重编 GUI/shared 消费者, 只重编 FeatureMeta.cpp)
 // ============================================================================
+namespace feature_meta {
+std::span<const FeatureMetadata> features(size_t level); // 该层字段表 (行序 = 列序)
+std::span<const char *const> categories_l1();            // Operator/{TS,CS}/<分类> 目录名 (排序)
+std::span<const char *const> categories_l2();            // 字段表二级分类 token (排序)
+} // namespace feature_meta
 
-// Macro to expand LEVEL_X_FIELDS into FeatureMetadata array
-// Note: Parameter order matches FeaturesDefine.hpp: ...psd, name_en, name_cn, description, formula
-//       But struct field order is: ...psd, formula, name_en, name_cn, description
-#define GENERATE_METADATA(code, width, valid_type, data_type, cat_l1, cat_l2, norm_method, psd, name_en, name_cn, description, formula) \
-  {#code, width, L2::ValidType::valid_type, FeatureDataType::data_type, FeatureCategoryL1::cat_l1, FeatureCategoryL2::cat_l2, NormMethod::norm_method, psd, formula, name_en, name_cn, description, 255},
-
-// Compile-time generated constexpr arrays
-namespace FeatureMetadataRegistry {
-constexpr FeatureMetadata FEATURES_L0[] = {LEVEL_0_FIELDS(GENERATE_METADATA)};
-constexpr FeatureMetadata FEATURES_L1[] = {LEVEL_1_FIELDS(GENERATE_METADATA)};
-
-constexpr size_t COUNT_L0 = sizeof(FEATURES_L0) / sizeof(FeatureMetadata);
-constexpr size_t COUNT_L1 = sizeof(FEATURES_L1) / sizeof(FeatureMetadata);
-} // namespace FeatureMetadataRegistry
-
-#undef GENERATE_METADATA
+// ts:: / cs:: 归一化枚举的 GUI 适配 (与 FeaturesDefine 的 to_string / *_ALL 同形, 供 TabFeature 过滤下拉 / 两列显示)
+inline constexpr EnumStr to_string(ts::TfId t) { return {ts::TF_TOKENS[static_cast<size_t>(t)], ts::TF_NAMES[static_cast<size_t>(t)]}; }
+inline constexpr EnumStr to_string(ts::MethodId m) { return {ts::METHOD_TOKENS[static_cast<size_t>(m)], ts::METHOD_NAMES[static_cast<size_t>(m)]}; }
+inline constexpr EnumStr to_string(cs::TfId t) { return {cs::TF_TOKENS[static_cast<size_t>(t)], cs::TF_NAMES[static_cast<size_t>(t)]}; }
+inline constexpr EnumStr to_string(cs::MethodId m) { return {cs::METHOD_TOKENS[static_cast<size_t>(m)], cs::METHOD_NAMES[static_cast<size_t>(m)]}; }
+template <class E>
+constexpr auto norm_enum_all() {
+  std::array<E, static_cast<size_t>(E::kCount)> a{};
+  for (size_t i = 0; i < a.size(); ++i)
+    a[i] = static_cast<E>(i);
+  return a;
+}
+inline constexpr auto ts_MethodId_ALL = norm_enum_all<ts::MethodId>();
+inline constexpr auto cs_MethodId_ALL = norm_enum_all<cs::MethodId>();
 
 // ============================================================================
 // Feature Data Structure (for SharedData)
@@ -55,10 +68,12 @@ struct Feature {
   // ==========================================================================
 
   struct Metadata {
-    std::vector<FeatureMetadata> features_l0;
-    std::vector<FeatureMetadata> features_l1;
+    std::vector<FeatureMetadata> features[LEVEL_COUNT]; // [level] (0=L0, 1=L1)
+    std::vector<std::string> deps[LEVEL_COUNT];         // [level][i] = 该特征直接依赖的字段 code (分号分隔), 与 features 平行
+    void init_from_compile_time();                      // Copy from constexpr arrays + resolve deps
 
-    void init_from_compile_time(); // Copy from constexpr arrays
+    // 字段 code → 该层列下标; 字段表里找不到 = 字段表与消费方脱节, assert
+    size_t col_of(size_t level, const char *code) const;
   };
   Metadata metadata;
 
@@ -67,48 +82,24 @@ struct Feature {
   // ==========================================================================
 
   struct Selection {
-    int selected_level = 0; // 0=L0, 1=L1
+    int selected_level = 1; // 0=L0, 1=L1 (GUI 只在这两层选特征, 默认 L1)
 
     // Filter states
     std::set<FeatureDataType> filter_data_type;
-    std::set<FeatureCategoryL1> filter_cat_l1;
-    std::set<FeatureCategoryL2> filter_cat_l2;
-    std::set<NormMethod> filter_norm_method;
+    std::set<std::string_view> filter_cat_l1;
+    std::set<std::string_view> filter_cat_l2;
+    std::set<ts::MethodId> filter_ts_method; // TS Norm 列按 Method 过滤 (Tf 只显示)
+    std::set<cs::MethodId> filter_cs_method; // CS Norm 列同
 
-    // Selected features
-    int primary_feature_idx = -1;      // Primary feature (single selection)
-    std::set<int> secondary_features;  // Other features (multi-selection)
+    // Selected features (multi-selection; primary = 首个, 供需要单选的消费方)
+    std::set<int> selected_features;
+
+    // 单选视图: 多选的首个, 无选时 -1
+    int primary_feature_idx() const { return selected_features.empty() ? -1 : *selected_features.begin(); }
 
     void clear();
   };
   Selection selection;
-
-  // ==========================================================================
-  // Analysis Results (reserved for future expansion)
-  // ==========================================================================
-
-  struct AnalysisResults {
-    // Distribution statistics
-    struct Distribution {
-      // mean, std, min, max, quantiles, histogram, etc.
-      // TODO: expand in the future
-    };
-
-    // Time series visualization
-    struct TimeSeries {
-      // plot data, rolling stats, etc.
-      // TODO: expand in the future
-    };
-
-    // Correlation analysis
-    struct Correlation {
-      // correlation matrix, heatmap data, etc.
-      // TODO: expand in the future
-    };
-
-    // More analysis types can be added here...
-  };
-  AnalysisResults analysis;
 
   // ==========================================================================
   // Methods

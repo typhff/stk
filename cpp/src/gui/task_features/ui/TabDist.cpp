@@ -1,9 +1,10 @@
 #include "gui/task_features/ui/TabDist.hpp"
 #include "gui/task_features/services/DistService.hpp"
+#include "gui/task_features/ui/Common.hpp"
+#include "misc/date.hpp"
 #include "shared/Asset.hpp"
 #include "shared/Config.hpp"
 #include "shared/Dist.hpp"
-#include "shared/Feature.hpp"
 #include "shared/SharedData.hpp"
 
 #include "imgui.h"
@@ -12,47 +13,15 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <map>
 
 namespace GUI::Features {
+
+using analysis::AggPdf;
 
 // ============================================================================
 // Helpers
 // ============================================================================
-
-static const char *StatusText(Dist::Compute::Status s) {
-  switch (s) {
-  case Dist::Compute::Status::Idle:
-    return "Idle";
-  case Dist::Compute::Status::Building:
-    return "Building...";
-  case Dist::Compute::Status::Querying:
-    return "Querying...";
-  case Dist::Compute::Status::Done:
-    return "Done";
-  case Dist::Compute::Status::Error:
-    return "Error";
-  case Dist::Compute::Status::Cancelled:
-    return "Cancelled";
-  }
-  return "?";
-}
-
-static ImVec4 StatusColor(Dist::Compute::Status s) {
-  switch (s) {
-  case Dist::Compute::Status::Idle:
-    return ImVec4(0.5f, 0.5f, 0.5f, 1.0f); // 灰色
-  case Dist::Compute::Status::Building:
-  case Dist::Compute::Status::Querying:
-    return ImVec4(0.2f, 0.7f, 1.0f, 1.0f); // 蓝色
-  case Dist::Compute::Status::Done:
-    return ImVec4(0.2f, 0.8f, 0.4f, 1.0f); // 绿色
-  case Dist::Compute::Status::Error:
-    return ImVec4(1.0f, 0.3f, 0.3f, 1.0f); // 红色
-  case Dist::Compute::Status::Cancelled:
-    return ImVec4(0.9f, 0.6f, 0.2f, 1.0f); // 橙色
-  }
-  return ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-}
 
 // Calculate distance from point to line segment (normalized coords)
 static double point_to_segment_dist_sq(double px, double py, double x1, double y1,
@@ -70,108 +39,90 @@ static double point_to_segment_dist_sq(double px, double py, double x1, double y
   return (px - closest_x) * (px - closest_x) + (py - closest_y) * (py - closest_y);
 }
 
-// Compute median and MAD from a vector of values
-static std::pair<float, float> compute_median_mad(const std::vector<float> &vals) {
-  if (vals.empty())
-    return {0.0f, 0.0f};
-  std::vector<float> sorted = vals;
-  std::sort(sorted.begin(), sorted.end());
-  float median = sorted[sorted.size() / 2];
-  std::vector<float> abs_devs;
-  abs_devs.reserve(vals.size());
-  for (float v : vals) {
-    abs_devs.push_back(std::abs(v - median));
+// Hover 命中阈值 (绘图区归一化坐标的距离平方)
+constexpr double kHoverDistSq = 0.001;
+
+// 折线到鼠标的最近段距离平方 (归一化坐标).
+// PDF 的 x 网格等距 → x 方向超出命中半径的段不可能入选, 只扫鼠标 x 窗口内的段
+// (资产截面 5000 条线 × 127 段, 逐段全扫每帧 ~64 万次, 裁剪后 ~2 段/线)
+static double nearest_seg_dist_sq(const float *x, const float *y, size_t n,
+                                  const ImPlotPoint &mouse, const ImPlotRect &limits) {
+  if (n < 2)
+    return 1e9;
+  const double x_range = limits.X.Max - limits.X.Min;
+  const double y_range = limits.Y.Max - limits.Y.Min;
+  const double nmx = (mouse.x - limits.X.Min) / x_range;
+  const double nmy = (mouse.y - limits.Y.Min) / y_range;
+
+  size_t j0 = 0, j1 = n - 1; // 扫段 [j0, j1)
+  const double dx = (x[n - 1] - x[0]) / static_cast<double>(n - 1);
+  if (dx > 0) {
+    const double wx = std::sqrt(kHoverDistSq) * x_range; // 命中半径换回 value 域
+    const double lo = (mouse.x - wx - x[0]) / dx;
+    const double hi = (mouse.x + wx - x[0]) / dx;
+    if (hi < 0.0 || lo > static_cast<double>(n - 1))
+      return 1e9;
+    j0 = lo <= 0.0 ? 0 : static_cast<size_t>(lo);
+    j1 = hi >= static_cast<double>(n - 1) ? n - 1 : static_cast<size_t>(hi) + 1;
   }
-  std::sort(abs_devs.begin(), abs_devs.end());
-  float mad = abs_devs[abs_devs.size() / 2];
-  return {median, mad};
+
+  double best = 1e9;
+  for (size_t j = j0; j < j1; ++j) {
+    const double nx1 = (x[j] - limits.X.Min) / x_range;
+    const double ny1 = (y[j] - limits.Y.Min) / y_range;
+    const double nx2 = (x[j + 1] - limits.X.Min) / x_range;
+    const double ny2 = (y[j + 1] - limits.Y.Min) / y_range;
+    best = std::min(best, point_to_segment_dist_sq(nmx, nmy, nx1, ny1, nx2, ny2));
+  }
+  return best;
 }
 
 // ============================================================================
-// Integrity Panel
+// 行业色: 一个行业一个颜色 (资产表静态, 缓存一次; 基本面未就绪时下帧重试)
 // ============================================================================
 
-// Color helpers for integrity display
-static ImVec4 GetMinMaxColor(float val) {
-  // Red if outside [-100, 100]
-  if (val > 100.0f || val < -100.0f) {
-    return ImVec4(1.0f, 0.3f, 0.3f, 1.0f); // 红色
+static void EnsureIndustryCache(DistUIState &ui, const Asset &asset, const AssetInfo &assetinfo) {
+  if (ui.industry_idx.size() == asset.items.size() && !ui.industry_names.empty())
+    return;
+  ui.industry_idx.assign(asset.items.size(), -1);
+  ui.industry_names.clear();
+  std::map<std::string, int> name_to_idx;
+  for (size_t a = 0; a < asset.items.size(); ++a) {
+    const auto &item = asset.items[a];
+    std::string ex = item.exchange;
+    std::transform(ex.begin(), ex.end(), ex.begin(), ::tolower);
+    const StockInfo *si = assetinfo.find_stock_info(ex + "." + item.asset_code);
+    if (!si || si->ind_name.empty())
+      continue;
+    auto [it, inserted] = name_to_idx.try_emplace(si->ind_name, static_cast<int>(ui.industry_names.size()));
+    if (inserted)
+      ui.industry_names.push_back(si->ind_name);
+    ui.industry_idx[a] = it->second;
   }
-  return ImVec4(0.2f, 0.8f, 0.4f, 1.0f); // 绿色
 }
 
-static ImVec4 GetZeroPctColor(float pct) {
-  // 20%以上红色, 10%以上黄色
-  if (pct >= 10.0f) {
-    return ImVec4(1.0f, 0.3f, 0.3f, 1.0f); // 红色
-  } else if (pct >= 5.0f) {
-    return ImVec4(1.0f, 0.9f, 0.3f, 1.0f); // 黄色
-  }
-  return ImVec4(0.2f, 0.8f, 0.4f, 1.0f); // 绿色
-}
-
-static ImVec4 GetNanInfPctColor(float pct) {
-  // 1%以上红色, 非零黄色
-  if (pct >= 1.0f) {
-    return ImVec4(1.0f, 0.3f, 0.3f, 1.0f); // 红色
-  } else if (pct > 0.0f) {
-    return ImVec4(1.0f, 0.9f, 0.3f, 1.0f); // 黄色
-  }
-  return ImVec4(0.2f, 0.8f, 0.4f, 1.0f); // 绿色
-}
-
-static void RenderIntegrity(const Dist::Integrity &integrity) {
-  float zero_pct = integrity.zero_pct();
-  float nan_pct = integrity.nan_pct();
-  float inf_pct = integrity.inf_pct();
-
-  // Zero with color
-  ImGui::Text("Zero: %zu (", integrity.n_zero);
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetZeroPctColor(zero_pct), "%.1f%%", zero_pct);
-  ImGui::SameLine(0, 0);
-  ImGui::Text(")");
-  ImGui::SameLine();
-
-  // NaN with color
-  ImGui::Text("NaN: %zu (", integrity.n_nan);
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetNanInfPctColor(nan_pct), "%.1f%%", nan_pct);
-  ImGui::SameLine(0, 0);
-  ImGui::Text(")");
-  ImGui::SameLine();
-
-  // +Inf with color
-  ImGui::Text("+Inf: %zu (", integrity.n_pos_inf);
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetNanInfPctColor(inf_pct), "%.1f%%", inf_pct);
-  ImGui::SameLine(0, 0);
-  ImGui::Text(")");
-  ImGui::SameLine();
-
-  // -Inf with color (same inf_pct as +Inf)
-  ImGui::Text("-Inf: %zu (", integrity.n_neg_inf);
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetNanInfPctColor(inf_pct), "%.1f%%", inf_pct);
-  ImGui::SameLine(0, 0);
-  ImGui::Text(")");
-  ImGui::SameLine();
-
-  // Min/Max with color
-  ImGui::Text("Min: ");
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetMinMaxColor(integrity.val_min), "%.2f", integrity.val_min);
-  ImGui::SameLine();
-  ImGui::Text("Max: ");
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(GetMinMaxColor(integrity.val_max), "%.2f", integrity.val_max);
+static ImVec4 IndustryColor(const DistUIState &ui, size_t asset_idx) {
+  const int idx = asset_idx < ui.industry_idx.size() ? ui.industry_idx[asset_idx] : -1;
+  if (idx < 0)
+    return ImVec4(0.5f, 0.5f, 0.5f, 1.0f); // 未知行业: 灰
+  const int n = static_cast<int>(ui.industry_names.size());
+  const float t = n > 1 ? static_cast<float>(idx) / static_cast<float>(n - 1) : 0.5f;
+  return ImPlot::SampleColormap(t, ImPlotColormap_Jet);
 }
 
 // ============================================================================
-// Window Control Panel
-// Row 1: Compute | Cancel | Status (n/m) | By selector
-// Row 2: Month slider (always visible, from config date range)
+// 维度 (四图对仗): 槽数 / 槽 sketch / 槽标签 —— 焦点滑条、PDF 面板、详情面板共用
+//   0 月度漂移 (months)  1 周内偏移 (by_weekday)  2 日内偏移 (by_tod)  3 资产截面 (lines)
 // ============================================================================
+
+enum Dim : int { DIM_MONTH = 0,
+                 DIM_WEEKDAY = 1,
+                 DIM_TOD = 2,
+                 DIM_ASSETS = 3 };
+
+static const char *kDimTitles[DistUIState::kDims] = {"PDF密度(月度漂移)", "PDF密度(周内偏移)",
+                                                     "PDF密度(日内偏移)", "资产截面(分布密度 + 分位数偏移)"};
+static const char *kWeekdayNames[7] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
 
 // Format month key "YYYYMM" -> "YYYY/MM"
 static std::string format_month(const std::string &m) {
@@ -180,862 +131,354 @@ static std::string format_month(const std::string &m) {
   return m;
 }
 
-// Get slider label: "YYYY/MM (n_samples)" or "YYYY/MM" if no cache
-static std::string get_month_label(const Dist &dist, int idx,
-                                   const std::vector<std::string> &months) {
-  if (idx < 0 || idx >= static_cast<int>(months.size()))
-    return "";
-  std::string label = format_month(months[idx]);
-  // Add n_samples if cache available
-  if (idx < static_cast<int>(dist.cache.size()) && dist.cache[idx].valid) {
-    label += " (" + std::to_string(dist.cache[idx].total.count()) + ")";
+// 槽数 (滑条范围). 月取 config 区间月份表 (构建前也有), 资产取 universe 子轴
+// (dist.lines, reset 时定; 首次构建前为空 → 滑条不显示)
+static int DimCount(const Dist &dist, const DistUIState &ui, int dim) {
+  switch (dim) {
+  case DIM_MONTH:
+    return static_cast<int>(ui.months.size());
+  case DIM_WEEKDAY:
+    return 7;
+  case DIM_TOD:
+    return static_cast<int>(kTodBins);
+  case DIM_ASSETS:
+    return static_cast<int>(dist.lines.size());
   }
+  return 0;
+}
+
+// 资产维焦点槽 = lines 下标 (子轴下标); 越界 (构建前 / universe 变小) 返回 -1.
+// 全局资产 (items 查询) 用 lines[槽].asset.
+static int FocusAssetOf(const Dist &dist, int focus) {
+  return focus >= 0 && static_cast<size_t>(focus) < dist.lines.size() ? focus : -1;
+}
+
+// 聚合维度 (0-2) 的槽快照; 数据未就绪 (槽表还没建) 返回 nullptr. 资产维度走 lines 快照
+static const AggPdf *DimSlot(const Dist &dist, int dim, int i) {
+  switch (dim) {
+  case DIM_MONTH:
+    return i < static_cast<int>(dist.months.size()) ? &dist.months[i] : nullptr;
+  case DIM_WEEKDAY:
+    return i < static_cast<int>(dist.by_weekday.size()) ? &dist.by_weekday[i] : nullptr;
+  case DIM_TOD:
+    return i < static_cast<int>(dist.by_tod.size()) ? &dist.by_tod[i] : nullptr;
+  }
+  return nullptr;
+}
+
+// 槽名 (不含样本数): "2024/01" / "Mon" / "09:15" / "000001 平安银行" (资产维 i = 子轴下标)
+static std::string DimName(const Dist &dist, const DistUIState &ui, const Asset &asset, int dim, int i) {
+  switch (dim) {
+  case DIM_MONTH:
+    return format_month(ui.months[i]);
+  case DIM_WEEKDAY:
+    return kWeekdayNames[i];
+  case DIM_TOD: {
+    char buf[8];
+    format_time_hm(buf, sizeof(buf), L1_to_Clock(kTodBinStart[i]));
+    return buf;
+  }
+  case DIM_ASSETS: {
+    const int s = FocusAssetOf(dist, i);
+    assert(s >= 0 && static_cast<size_t>(dist.lines[s].asset) < asset.items.size());
+    const auto &item = asset.items[dist.lines[s].asset];
+    return item.asset_code + " " + item.asset_name;
+  }
+  }
+  return "";
+}
+
+// 槽样本数 (0 = 尚无数据; 资产维 i = 子轴下标)
+static uint64_t DimSamples(const Dist &dist, int dim, int i) {
+  if (dim == DIM_ASSETS) {
+    const int s = FocusAssetOf(dist, i);
+    return s >= 0 ? dist.lines[s].n : 0;
+  }
+  const AggPdf *p = DimSlot(dist, dim, i);
+  return p ? p->n : 0;
+}
+
+// 滑条标签: "槽名 (n)" / "槽名"
+static std::string DimLabel(const Dist &dist, const DistUIState &ui, const Asset &asset, int dim, int i) {
+  std::string label = DimName(dist, ui, asset, dim, i);
+  const uint64_t n = DimSamples(dist, dim, i);
+  if (n > 0)
+    label += " (" + std::to_string(n) + ")";
   return label;
 }
 
-// Generate months list from config date range
-static std::vector<std::string> generate_months(const std::string &start_date,
-                                                const std::string &end_date) {
-  std::vector<std::string> months;
-  // Parse dates (YYYY-MM-DD or YYYYMMDD)
-  auto parse_month = [](const std::string &date) -> std::string {
-    std::string d;
-    for (char c : date)
-      if (c != '-')
-        d += c;
-    return d.size() >= 6 ? d.substr(0, 6) : "";
-  };
-
-  std::string start_month = parse_month(start_date);
-  std::string end_month = parse_month(end_date);
-  if (start_month.empty() || end_month.empty())
-    return months;
-
-  int y = std::stoi(start_month.substr(0, 4));
-  int m = std::stoi(start_month.substr(4, 2));
-  while (true) {
-    char buf[8];
-    snprintf(buf, sizeof(buf), "%04d%02d", y, m);
-    std::string month_key = buf;
-    if (month_key > end_month)
-      break;
-    months.push_back(month_key);
-    if (++m > 12) {
-      m = 1;
-      ++y;
-    }
-  }
-  return months;
-}
+// ============================================================================
+// Window Control Panel
+// Row 1: Compute | Cancel | Status (n/m)
+// Row 2: 通用焦点滑条: 作用于 selected_dimension, 各维度焦点独立记忆
+// ============================================================================
 
 static void RenderWindowControl(DistService *service, SharedData &data,
                                 DistUIState &ui) {
   auto &dist = data.dist;
 
-  // Row 1: Compute | Cancel | Status | By selector
-  bool can_compute =
-      !dist.compute.is_busy() && data.feature.selection.primary_feature_idx >= 0;
-  ImGui::BeginDisabled(!can_compute);
-  if (ImGui::Button("Compute")) {
-    service->RequestCompute();
+  // Row 1: Compute | Cancel | Status (天是唯一流式维度: 每批扫全部资产, 全资产逐批收敛)
+  const int action = RenderStreamControl(dist, data, "天");
+  if (action > 0)
+    service->RequestCompute(data);
+  else if (action < 0)
+    service->RequestCancel();
+
+  // Row 2: 焦点滑条 (月份表来自 config 区间, 缓存; 枚举与 ReadScope 同一函数)
+  const std::string months_key = data.config.start_date + "|" + data.config.end_date;
+  if (ui.months_key != months_key) {
+    ui.months_key = months_key;
+    ui.months = misc::iter_months(data.config.start_date, data.config.end_date);
   }
-  ImGui::EndDisabled();
-
-  ImGui::SameLine();
-  if (ImGui::Button("Cancel")) {
-    dist.cancel();
-  }
-
-  ImGui::SameLine();
-  size_t done = dist.compute.done.load();
-  size_t total = dist.compute.total;
-  ImGui::Text("Status: ");
-  ImGui::SameLine(0, 0);
-  ImGui::TextColored(StatusColor(dist.compute.status), "%s", StatusText(dist.compute.status));
-  ImGui::SameLine(0, 0);
-  ImGui::Text(" (%zu/%zu)", done, total);
-
-  // Row 2: Month slider (always visible from config date range)
-  auto months = generate_months(data.config.start_date, data.config.end_date);
-  if (!months.empty()) {
-    int n_months = static_cast<int>(months.size());
-    ui.focus_month_idx = std::clamp(ui.focus_month_idx, 0, n_months - 1);
-
-    std::string label = get_month_label(dist, ui.focus_month_idx, months);
+  const int dim = ui.selected_dimension;
+  const int n = DimCount(dist, ui, dim);
+  if (n > 0) {
+    int &focus = ui.focus[dim];
+    focus = std::clamp(focus, 0, n - 1);
+    const std::string label = DimLabel(dist, ui, data.asset, dim, focus);
     ImGui::SetNextItemWidth(-1);
-    if (ImGui::SliderInt("##FocusMonth", &ui.focus_month_idx, 0, n_months - 1, label.c_str())) {
-      dist.input.focus_month_idx = ui.focus_month_idx;
-    }
+    ImGui::SliderInt("##Focus", &focus, 0, n - 1, label.c_str());
+    ui.focus_active = ImGui::IsItemActive(); // 按住拖动中 → 该维度的图高亮焦点
+  } else {
+    ui.focus_active = false;
   }
 }
 
 // ============================================================================
-// Moments Panel (Left Column)
-// Color bands with boundary labels, current month value vs all months MAD
+// 统一高亮 (四图 + 图4 hover 共用): 目标线 白描边 + cyan 置顶; 高亮模式下其余线压到 kDimAlpha
 // ============================================================================
 
-// Zone determination: 0=normal(green), 1=warn(yellow), 2=anomaly(red)
-static int get_zone(float val, float normal_lo, float normal_hi, float warn_lo,
-                    float warn_hi) {
-  if (val >= normal_lo && val <= normal_hi)
-    return 0;
-  if (val >= warn_lo && val <= warn_hi)
-    return 1;
-  return 2;
+constexpr float kDimAlpha = 0.1f;
+
+// 该维度是否处于"滑条拖动高亮"模式
+static bool FocusHighlighting(const DistUIState &ui, int dim) {
+  return ui.focus_active && ui.selected_dimension == dim;
 }
 
-static ImU32 zone_color(int zone) {
-  if (zone == 0)
-    return IM_COL32(60, 200, 60, 255); // green
-  if (zone == 1)
-    return IM_COL32(220, 200, 60, 255); // yellow
-  return IM_COL32(220, 80, 80, 255);    // red
+// ============================================================================
+// Asset Color (资产截面图 顶部散点 + PDF 折线)
+// 模式: 0=行业(Jet), 1=市值, 2=PE, 3=PB, 4=PS, 5=PCF, 6=股息率(Viridis)
+// 连续值按 5/95 分位 winsorize 后线性映射到 colormap, 离群值饱和
+// ============================================================================
+
+// 取连续值字段的字符串 → float; 缺失/解析失败 → NaN
+static float AssetColorValue(const StockInfo &si, int mode) {
+  const std::string *field = nullptr;
+  switch (mode) {
+  case 1:
+    field = &si.mcap;
+    break;
+  case 2:
+    field = &si.peTTM;
+    break;
+  case 3:
+    field = &si.pbMRQ;
+    break;
+  case 4:
+    field = &si.psTTM;
+    break;
+  case 5:
+    field = &si.pcfNcfTTM;
+    break;
+  case 6:
+    field = &si.dy1y;
+    break;
+  default:
+    return std::nanf("");
+  }
+  if (field->empty())
+    return std::nanf("");
+  try {
+    return std::stof(*field);
+  } catch (...) {
+    return std::nanf("");
+  }
 }
 
-// Color band with boundary labels
-// Format: Label text first, then bar below
-static void RenderMomentBand(const char *label, float current_val,
-                             float bound_lo, float bound_hi,
-                             float range_lo, float range_hi, float normal_lo,
-                             float normal_hi, float warn_lo, float warn_hi) {
-  // Text: "Label: current (bound_lo/bound_hi)" with zone colors, first
-  int zone_cur = get_zone(current_val, normal_lo, normal_hi, warn_lo, warn_hi);
-  int zone_bound_lo = get_zone(bound_lo, normal_lo, normal_hi, warn_lo, warn_hi);
-  int zone_bound_hi = get_zone(bound_hi, normal_lo, normal_hi, warn_lo, warn_hi);
-
-  // Label with bold font and underline
-  ImVec2 label_pos = ImGui::GetCursorScreenPos();
-
-  // Use bold font if available (Fonts[0] is typically bold)
-  ImFont *font = ImGui::GetIO().Fonts->Fonts.Size > 0 ? ImGui::GetIO().Fonts->Fonts[0] : ImGui::GetFont();
-  ImGui::PushFont(font);
-
-  char label_text[128];
-  snprintf(label_text, sizeof(label_text), "%s: ", label);
-  ImVec2 text_size = ImGui::CalcTextSize(label_text);
-
-  ImGui::Text("%s", label_text);
-
-  // Draw underline
-  ImDrawList *draw_label = ImGui::GetWindowDrawList();
-  draw_label->AddLine(ImVec2(label_pos.x, label_pos.y + text_size.y),
-                      ImVec2(label_pos.x + text_size.x, label_pos.y + text_size.y),
-                      ImGui::GetColorU32(ImGuiCol_Text), 1.0f);
-
-  ImGui::PopFont();
-  ImGui::SameLine(0, 0);
-  ImGui::PushStyleColor(ImGuiCol_Text, zone_color(zone_cur));
-  ImGui::Text("%.2f", current_val);
-  ImGui::PopStyleColor();
-  ImGui::SameLine(0, 0);
-  ImGui::Text(" (");
-  ImGui::SameLine(0, 0);
-  ImGui::PushStyleColor(ImGuiCol_Text, zone_color(zone_bound_lo));
-  ImGui::Text("%.2f", bound_lo);
-  ImGui::PopStyleColor();
-  ImGui::SameLine(0, 0);
-  ImGui::Text("/");
-  ImGui::SameLine(0, 0);
-  ImGui::PushStyleColor(ImGuiCol_Text, zone_color(zone_bound_hi));
-  ImGui::Text("%.2f", bound_hi);
-  ImGui::PopStyleColor();
-  ImGui::SameLine(0, 0);
-  ImGui::Text(")");
-
-  // Now draw the bar below
-  ImDrawList *draw = ImGui::GetWindowDrawList();
-  ImVec2 pos = ImGui::GetCursorScreenPos();
-  float width = ImGui::GetContentRegionAvail().x;
-  float bar_height = 12.0f; // Compact bar height
-
-  float range = range_hi - range_lo;
-  auto to_x = [&](float v) {
-    return pos.x + std::clamp((v - range_lo) / range, 0.0f, 1.0f) * width;
-  };
-
-  // Bar vertical bounds (labels directly on bar)
-  float y_top = pos.y;
-  float y_bot = y_top + bar_height;
-
-  // Draw color bands (all aligned y_top to y_bot)
-  // Anomaly bands (red)
-  draw->AddRectFilled(ImVec2(to_x(range_lo), y_top),
-                      ImVec2(to_x(warn_lo), y_bot),
-                      IM_COL32(180, 60, 60, 200));
-  draw->AddRectFilled(ImVec2(to_x(warn_hi), y_top),
-                      ImVec2(to_x(range_hi), y_bot),
-                      IM_COL32(180, 60, 60, 200));
-
-  // Warn bands (yellow)
-  draw->AddRectFilled(ImVec2(to_x(warn_lo), y_top),
-                      ImVec2(to_x(normal_lo), y_bot),
-                      IM_COL32(200, 180, 60, 200));
-  draw->AddRectFilled(ImVec2(to_x(normal_hi), y_top),
-                      ImVec2(to_x(warn_hi), y_bot),
-                      IM_COL32(200, 180, 60, 200));
-
-  // Normal band (green)
-  draw->AddRectFilled(ImVec2(to_x(normal_lo), y_top),
-                      ImVec2(to_x(normal_hi), y_bot),
-                      IM_COL32(60, 160, 60, 200));
-
-  // Bound range markers (slightly inset) - either MAD or min/max
-  draw->AddRect(ImVec2(to_x(bound_lo), y_top + 1),
-                ImVec2(to_x(bound_hi), y_bot - 1),
-                IM_COL32(255, 255, 255, 180), 0.0f, 0, 1.5f);
-
-  // Current value marker (cyan diamond, centered)
-  float cv_x = to_x(current_val);
-  float cy = (y_top + y_bot) * 0.5f;
-  draw->AddQuadFilled(ImVec2(cv_x, cy - 4), ImVec2(cv_x + 3, cy),
-                      ImVec2(cv_x, cy + 4), ImVec2(cv_x - 3, cy),
-                      IM_COL32(0, 255, 255, 255));
-
-  // Boundary labels - small font, directly on bar
-  // All labels drawn at same height, overlaid on the bar
-  ImFont *small_font = ImGui::GetFont();
-  float small_font_size = ImGui::GetFontSize() * 0.75f;          // Compact font size
-  float label_y = y_top + (bar_height - small_font_size) * 0.5f; // Vertically centered
-  char buf[16];
-
-  // warn_lo (align right edge to boundary)
-  snprintf(buf, sizeof(buf), "%.1f", warn_lo);
-  float text_width_warn_lo = small_font->CalcTextSizeA(small_font_size, FLT_MAX, 0.0f, buf).x;
-  draw->AddText(small_font, small_font_size, ImVec2(to_x(warn_lo) - text_width_warn_lo, label_y), IM_COL32(255, 255, 255, 255), buf);
-
-  // normal_lo (align right edge to boundary)
-  snprintf(buf, sizeof(buf), "%.1f", normal_lo);
-  float text_width_normal_lo = small_font->CalcTextSizeA(small_font_size, FLT_MAX, 0.0f, buf).x;
-  draw->AddText(small_font, small_font_size, ImVec2(to_x(normal_lo) - text_width_normal_lo, label_y), IM_COL32(255, 255, 255, 255), buf);
-
-  // normal_hi (align left edge to boundary)
-  snprintf(buf, sizeof(buf), "%.1f", normal_hi);
-  draw->AddText(small_font, small_font_size, ImVec2(to_x(normal_hi) + 1, label_y), IM_COL32(255, 255, 255, 255), buf);
-
-  // warn_hi (align left edge to boundary)
-  snprintf(buf, sizeof(buf), "%.1f", warn_hi);
-  draw->AddText(small_font, small_font_size, ImVec2(to_x(warn_hi) + 1, label_y), IM_COL32(255, 255, 255, 255), buf);
-
-  ImGui::Dummy(ImVec2(width, bar_height));
+// 构建连续值缓存 (资产表静态, 每模式一次): [A] + 5/95 分位范围
+static void EnsureColorCache(DistUIState &ui, const Asset &asset, const AssetInfo &assetinfo) {
+  if (ui.color_cache_mode == ui.color_mode && !ui.color_values.empty())
+    return;
+  ui.color_cache_mode = ui.color_mode;
+  ui.color_values.assign(asset.items.size(), std::nanf(""));
+  std::vector<float> valid;
+  valid.reserve(asset.items.size());
+  for (size_t a = 0; a < asset.items.size(); ++a) {
+    const auto &item = asset.items[a];
+    std::string ex = item.exchange;
+    std::transform(ex.begin(), ex.end(), ex.begin(), ::tolower);
+    const StockInfo *si = assetinfo.find_stock_info(ex + "." + item.asset_code);
+    float v = si ? AssetColorValue(*si, ui.color_mode) : std::nanf("");
+    ui.color_values[a] = v;
+    if (!std::isnan(v))
+      valid.push_back(v);
+  }
+  if (valid.size() >= 2) {
+    std::sort(valid.begin(), valid.end());
+    size_t n = valid.size();
+    ui.color_lo = valid[static_cast<size_t>(0.05f * n)];
+    ui.color_hi = valid[static_cast<size_t>(0.95f * n)];
+    if (ui.color_hi <= ui.color_lo)
+      ui.color_hi = ui.color_lo + 1e-6f;
+  } else {
+    ui.color_lo = 0.0f;
+    ui.color_hi = 1.0f;
+  }
 }
 
-static void RenderMomentsPanel(const Dist &dist, int selected_dimension, int focus_month_idx) {
-  // Compact height: header + 4 moment bands (each = label line + 12px bar)
-  float line_h = ImGui::GetTextLineHeightWithSpacing();
-  float bar_px = 12.0f;
-  float band_h = line_h + bar_px;
-  float panel_h = line_h * 2 + band_h * 4 + ImGui::GetStyle().WindowPadding.y * 2;
-  ImGui::BeginChild("MomentsPanel", ImVec2(350, panel_h), true);
-  ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]); // Use default font with bold style
-  ImGui::TextUnformatted("[阶矩展开]");
+// 统一取色: 行业 → Jet; 连续值 → Viridis (5/95 winsorize)
+static ImVec4 AssetColor(const DistUIState &ui, size_t asset_idx) {
+  if (ui.color_mode == 0)
+    return IndustryColor(ui, asset_idx);
+  if (asset_idx >= ui.color_values.size())
+    return ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  float v = ui.color_values[asset_idx];
+  if (std::isnan(v))
+    return ImVec4(0.5f, 0.5f, 0.5f, 1.0f);
+  float t = (ui.color_hi > ui.color_lo)
+                ? std::clamp((v - ui.color_lo) / (ui.color_hi - ui.color_lo), 0.0f, 1.0f)
+                : 0.5f;
+  return ImPlot::SampleColormap(t, ImPlotColormap_Viridis);
+}
+
+// ============================================================================
+// Color Mode Selector (Left Column, hover 详情上方)
+// ============================================================================
+
+static const char *kColorModeNames[] = {"行业", "市值", "PE", "PB",
+                                        "PS", "PCF", "股息率"};
+
+static void RenderColorModeSelector(DistUIState &ui, const Asset &asset,
+                                    const AssetInfo &assetinfo) {
+  ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]);
+  ImGui::TextUnformatted("[染色]");
   ImGui::PopFont();
   ImGui::SameLine();
-  ImGui::TextDisabled("(?)");
-
-  // Tooltip on help marker
-  if (ImGui::IsItemHovered()) {
-    ImGui::BeginTooltip();
-
-    // Expansion objects table
-    if (ImGui::BeginTable("ExpansionTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
-      ImGui::TableSetupColumn("展开对象");
-      ImGui::TableSetupColumn("展开变量");
-      ImGui::TableSetupColumn("展开形式");
-      ImGui::TableSetupColumn("名称 / 定理");
-      ImGui::TableSetupColumn("为什么重要");
-      ImGui::TableHeadersRow();
-
-      // Row 1: 函数期望
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("函数期望 (E[f(X)])");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("(X - E[X])");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("幂级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("Taylor + 矩展开");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("风险、PnL、凸性分析的基础");
-
-      // Row 2: 特征函数
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("特征函数 (φ(t)=E[e^{itX}])");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("(t)");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("幂级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("特征函数展开");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("所有矩的母体");
-
-      // Row 3: 对数特征函数
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("对数特征函数 (log φ(t))");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("(t)");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("幂级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("累积量展开");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("比矩稳定,叠加最干净");
-
-      // Row 4: 概率密度函数 (Hermite)
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("概率密度函数 (p(x))");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("Hermite 基");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("正交级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("Gram-Charlier A");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("最直接的\"分布级\"展开");
-
-      // Row 5: 概率密度函数 (Edgeworth)
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("概率密度函数 (p(x))");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("(n^{-1/2})");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("渐近级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("Edgeworth 展开");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("CLT 的高阶修正");
-
-      // Row 6: 小噪声随机变量
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("小噪声随机变量 (X+ε)");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("(ε)");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("幂级数");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("Delta Method");
-      ImGui::TableSetColumnIndex(4);
-      ImGui::Text("统计误差传播核心");
-
-      ImGui::EndTable();
-    }
-
-    ImGui::Spacing();
-    ImGui::Separator();
-    ImGui::Spacing();
-
-    // Moments definition table
-    if (ImGui::BeginTable("MomentsDefTable", 4, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
-      ImGui::TableSetupColumn("阶数");
-      ImGui::TableSetupColumn("普通矩 (m_n)");
-      ImGui::TableSetupColumn("中心矩 (μ_n)");
-      ImGui::TableSetupColumn("标准矩 (γ_n)");
-      ImGui::TableHeadersRow();
-
-      // Row: 定义
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("定义");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("E[X^n]");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("E[(X-E[X])^n]");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("E[(X-E[X])^n]/(E[(X-E[X])^2])^(n/2)");
-
-      // Row: 1阶
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("1");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("均值");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("0");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("0");
-
-      // Row: 2阶
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("2");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("\\");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("方差");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("1");
-
-      // Row: 3阶
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("3");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("\\");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("\\");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("偏度");
-
-      // Row: 4阶
-      ImGui::TableNextRow();
-      ImGui::TableSetColumnIndex(0);
-      ImGui::Text("4");
-      ImGui::TableSetColumnIndex(1);
-      ImGui::Text("\\");
-      ImGui::TableSetColumnIndex(2);
-      ImGui::Text("\\");
-      ImGui::TableSetColumnIndex(3);
-      ImGui::Text("峰度");
-
-      ImGui::EndTable();
-    }
-    ImGui::EndTooltip();
+  ImGui::SetNextItemWidth(-1);
+  ImGui::Combo("##ColorMode", &ui.color_mode, kColorModeNames,
+               IM_ARRAYSIZE(kColorModeNames));
+  EnsureColorCache(ui, asset, assetinfo);
+  // 连续模式显示当前 winsorize 范围
+  if (ui.color_mode != 0 && ui.color_hi > ui.color_lo) {
+    ImGui::TextDisabled("范围 [%.3g, %.3g]", ui.color_lo, ui.color_hi);
   }
-
-  ImGui::Separator();
-
-  if (dist.compute.status != Dist::Compute::Status::Done) {
-    ImGui::Text("No data");
-    ImGui::EndChild();
-    return;
-  }
-
-  // Collect moment values based on selected dimension
-  std::vector<float> means, vars, skews, kurts;
-
-  // Dimension: 0=MONTH, 1=WEEKDAY, 2=HOUR, 3=ASSETS
-  if (selected_dimension == 0) {
-    // MONTH dimension
-    for (const auto &mc : dist.cache) {
-      if (mc.valid && mc.total.count() >= kMinSamples) {
-        means.push_back(static_cast<float>(mc.total.mean()));
-        vars.push_back(static_cast<float>(mc.total.var()));
-        skews.push_back(static_cast<float>(mc.total.skew()));
-        kurts.push_back(static_cast<float>(mc.total.kurt()));
-      }
-    }
-  } else if (selected_dimension == 1) {
-    // WEEKDAY dimension
-    for (size_t wd = 0; wd < dist.global_by_weekday.size() && wd < 7; ++wd) {
-      const auto &kll = dist.global_by_weekday[wd];
-      if (kll.count() >= kMinSamples) {
-        means.push_back(static_cast<float>(kll.mean()));
-        vars.push_back(static_cast<float>(kll.var()));
-        skews.push_back(static_cast<float>(kll.skew()));
-        kurts.push_back(static_cast<float>(kll.kurt()));
-      }
-    }
-  } else if (selected_dimension == 2) {
-    // HOUR dimension
-    for (size_t h = 0; h < dist.global_by_hour.size() && h < 24; ++h) {
-      const auto &kll = dist.global_by_hour[h];
-      if (kll.count() >= kMinSamples) {
-        means.push_back(static_cast<float>(kll.mean()));
-        vars.push_back(static_cast<float>(kll.var()));
-        skews.push_back(static_cast<float>(kll.skew()));
-        kurts.push_back(static_cast<float>(kll.kurt()));
-      }
-    }
-  } else if (selected_dimension == 3) {
-    // ASSETS dimension
-    for (size_t a = 0; a < dist.global_by_asset.size(); ++a) {
-      const auto &kll = dist.global_by_asset[a];
-      if (kll.count() >= kMinSamples) {
-        means.push_back(static_cast<float>(kll.mean()));
-        vars.push_back(static_cast<float>(kll.var()));
-        skews.push_back(static_cast<float>(kll.skew()));
-        kurts.push_back(static_cast<float>(kll.kurt()));
-      }
-    }
-  }
-
-  if (means.empty()) {
-    ImGui::Text("No data");
-    ImGui::EndChild();
-    return;
-  }
-
-  // Compute mean (average) for each moment type
-  auto compute_mean = [](const std::vector<float> &vals) -> float {
-    if (vals.empty())
-      return 0.0f;
-    float sum = 0.0f;
-    for (float v : vals)
-      sum += v;
-    return sum / vals.size();
-  };
-
-  // Compute min/max
-  auto compute_min = [](const std::vector<float> &vals) -> float {
-    if (vals.empty())
-      return 0.0f;
-    return *std::min_element(vals.begin(), vals.end());
-  };
-
-  auto compute_max = [](const std::vector<float> &vals) -> float {
-    if (vals.empty())
-      return 0.0f;
-    return *std::max_element(vals.begin(), vals.end());
-  };
-
-  // Compute MAD for each moment type
-  auto compute_mad = [](const std::vector<float> &vals) -> float {
-    if (vals.empty())
-      return 0.0f;
-    // Compute median
-    std::vector<float> sorted = vals;
-    std::sort(sorted.begin(), sorted.end());
-    float median = sorted[sorted.size() / 2];
-    // Compute MAD
-    std::vector<float> abs_devs;
-    abs_devs.reserve(vals.size());
-    for (float v : vals) {
-      abs_devs.push_back(std::abs(v - median));
-    }
-    std::sort(abs_devs.begin(), abs_devs.end());
-    return abs_devs[abs_devs.size() / 2];
-  };
-
-  float mean_mean = compute_mean(means);
-  float mean_var = compute_mean(vars);
-  float mean_skew = compute_mean(skews);
-  float mean_kurt = compute_mean(kurts);
-
-  // For dimensions 0,1,2 (MONTH, WEEKDAY, HOUR): use min/max
-  // For dimension 3 (ASSETS): use MAD
-  float lower_mean, upper_mean, lower_var, upper_var;
-  float lower_skew, upper_skew, lower_kurt, upper_kurt;
-
-  if (selected_dimension == 3) {
-    // ASSETS dimension: use MAD
-    float mad_mean = compute_mad(means);
-    float mad_var = compute_mad(vars);
-    float mad_skew = compute_mad(skews);
-    float mad_kurt = compute_mad(kurts);
-
-    lower_mean = mean_mean - 2.5f * mad_mean;
-    upper_mean = mean_mean + 2.5f * mad_mean;
-    lower_var = mean_var - 2.5f * mad_var;
-    upper_var = mean_var + 2.5f * mad_var;
-    lower_skew = mean_skew - 2.5f * mad_skew;
-    upper_skew = mean_skew + 2.5f * mad_skew;
-    lower_kurt = mean_kurt - 2.5f * mad_kurt;
-    upper_kurt = mean_kurt + 2.5f * mad_kurt;
-  } else {
-    // MONTH, WEEKDAY, HOUR dimensions: use min/max
-    lower_mean = compute_min(means);
-    upper_mean = compute_max(means);
-    lower_var = compute_min(vars);
-    upper_var = compute_max(vars);
-    lower_skew = compute_min(skews);
-    upper_skew = compute_max(skews);
-    lower_kurt = compute_min(kurts);
-    upper_kurt = compute_max(kurts);
-  }
-
-  // Get current value to display
-  // For MONTH: use slider month value; for others: use mean
-  float display_mean, display_var, display_skew, display_kurt;
-
-  if (selected_dimension == 0 && focus_month_idx >= 0 &&
-      focus_month_idx < static_cast<int>(dist.cache.size()) &&
-      dist.cache[focus_month_idx].valid) {
-    // MONTH dimension: show slider month value
-    const auto &mc = dist.cache[focus_month_idx];
-    display_mean = static_cast<float>(mc.total.mean());
-    display_var = static_cast<float>(mc.total.var());
-    display_skew = static_cast<float>(mc.total.skew());
-    display_kurt = static_cast<float>(mc.total.kurt());
-  } else {
-    // Other dimensions: show mean value
-    display_mean = mean_mean;
-    display_var = mean_var;
-    display_skew = mean_skew;
-    display_kurt = mean_kurt;
-  }
-
-  // Color bands with boundaries (compact layout, no extra spacing)
-  RenderMomentBand("Mean/均值(1阶普通矩)", display_mean, lower_mean, upper_mean, -1.0f, 1.0f, -0.1f,
-                   0.1f, -0.3f, 0.3f);
-  RenderMomentBand("Var/方差(2阶中心矩)", display_var, lower_var, upper_var, 0.0f, 3.0f,
-                   0.5f, 1.2f, 0.2f, 2.0f);
-  RenderMomentBand("Skew/偏度(3阶标准矩)", display_skew, lower_skew, upper_skew, -4.0f, 4.0f,
-                   -0.5f, 0.5f, -1.5f, 1.5f);
-  RenderMomentBand("Kurt/峰度(4阶标准矩)", display_kurt, lower_kurt, upper_kurt, -3.0f, 15.0f,
-                   0.0f, 3.0f, -1.0f, 6.0f);
-
-  ImGui::EndChild();
 }
 
 // ============================================================================
 // PDF Panels - Multiple views with hover tooltips
 // ============================================================================
 
-// Common PDF data structure
-struct PDFData {
-  const float *x = nullptr;
-  const float *y = nullptr;
-  size_t n = 0;
-  std::string label;
-  int month_idx = -1; // Original month index for focus comparison
-};
+// 选中维度的边框高亮 (四图共用)
+static void DrawSelectedBorder() {
+  ImDrawList *draw = ImGui::GetWindowDrawList();
+  draw->AddRect(ImGui::GetItemRectMin(), ImGui::GetItemRectMax(), IM_COL32(0, 255, 255, 255), 0.0f, 0, 3.0f);
+}
 
-// Generic PDF rendering with hover detection
-template <typename GetTooltipFunc>
-static int RenderPDFPlot(const char *plot_id, const std::vector<PDFData> &pdfs,
-                         int focus_idx, bool need_autofit, GetTooltipFunc get_tooltip) {
-  int hovered_idx = -1;
-  double min_dist_sq = 1e9;
+// 聚合维度 (月/周/日内) PDF 面板: 每槽一条线, 离焦点越近越亮 (Hot colormap), 焦点线加粗置顶.
+// 消费 AggPdf 发布快照 (worker 批末导出成品), 零计算只画. 点击图 → 选中该维度 (滑条切过去).
+static void RenderPDFByDim(const Dist &dist, DistUIState &ui, const Asset &asset, int dim,
+                           int &clicked_dimension) {
+  char child_id[16];
+  snprintf(child_id, sizeof(child_id), "PDFDim%d", dim);
+  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2, 2));
+  ImGui::BeginChild(child_id, ImVec2(0, 0), false);
+  ImGui::PopStyleVar();
+  ImGui::TextUnformatted(kDimTitles[dim]);
+  ImGui::Separator();
 
-  // Trigger autofit if requested
-  if (need_autofit) {
-    ImPlot::SetNextAxesToFit();
+  const int n_items = DimCount(dist, ui, dim);
+  if (n_items == 0 || DimSlot(dist, dim, 0) == nullptr) {
+    ImGui::Text("No data");
+    ImGui::EndChild();
+    return;
   }
 
+  // 流式: 槽随批次增长, 样本够了 (n_pts > 0) 就画
+  auto line_of = [&](int i) -> const AggPdf * {
+    const AggPdf *p = DimSlot(dist, dim, i);
+    return p && p->n_pts > 0 ? p : nullptr;
+  };
+  int max_dist = 0;
+  bool any_line = false;
+  const int focus = ui.focus[dim];
+  for (int i = 0; i < n_items; ++i)
+    if (line_of(i)) {
+      any_line = true;
+      max_dist = std::max(max_dist, std::abs(i - focus));
+    }
+
+  int hovered_idx = -1;
+  double min_dist_sq = 1e9;
+  bool plot_clicked = false;
+
+  // 有线才 fit, 并就此消费掉 pending
+  const bool need_autofit = ui.fit[dim] && any_line;
+  ui.fit[dim] &= !need_autofit;
+  if (need_autofit)
+    ImPlot::SetNextAxesToFit();
+
+  char plot_id[16];
+  snprintf(plot_id, sizeof(plot_id), "##PDF%d", dim);
   if (ImPlot::BeginPlot(plot_id, ImVec2(-1, -1))) {
     ImPlot::SetupAxes(nullptr, nullptr,
                       ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoTickLabels,
                       ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoTickLabels);
 
-    int n_items = static_cast<int>(pdfs.size());
-
-    // Compute max distance for normalization (only for month plots with focus)
-    int max_dist = 0;
-    if (focus_idx >= 0) {
-      for (int i = 0; i < n_items; ++i) {
-        if (pdfs[i].n == 0 || pdfs[i].month_idx < 0)
-          continue;
-        int dist = std::abs(pdfs[i].month_idx - focus_idx);
-        max_dist = std::max(max_dist, dist);
-      }
-    }
-
-    // Draw all lines with color based on distance to focus
+    // 亮度 = 与焦点的距离 (越近越亮); 滑条拖动中: 其余压暗, 焦点线置顶高亮 (松手即恢复)
+    const bool dimmed = FocusHighlighting(ui, dim);
     ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 2.0f);
     for (int i = 0; i < n_items; ++i) {
-      if (pdfs[i].n == 0)
+      const AggPdf *p = line_of(i);
+      if (!p || (dimmed && i == focus))
         continue;
-
-      float t; // colormap parameter: 0=dark, 1=bright
-      if (focus_idx >= 0 && pdfs[i].month_idx >= 0 && max_dist > 0) {
-        // Month plot with focus: closer to focus = brighter
-        int dist = std::abs(pdfs[i].month_idx - focus_idx);
-        t = 1.0f - static_cast<float>(dist) / static_cast<float>(max_dist);
-      } else {
-        // No focus (weekday/hour) or single month: uniform distribution
-        t = static_cast<float>(i) / static_cast<float>(n_items);
-      }
-
+      const float t = max_dist > 0 ? 1.0f - static_cast<float>(std::abs(i - focus)) / static_cast<float>(max_dist) : 0.5f;
       ImVec4 color = ImPlot::SampleColormap(t, ImPlotColormap_Hot);
+      if (dimmed)
+        color.w = kDimAlpha;
       ImPlot::SetNextLineStyle(color, 1.0f);
-      ImPlot::PlotLine("##pdf", pdfs[i].x, pdfs[i].y, static_cast<int>(pdfs[i].n));
+      ImPlot::PlotLine("##pdf", p->x.data(), p->y.data(), static_cast<int>(p->n_pts));
     }
     ImPlot::PopStyleVar();
 
-    // Detect hover
+    if (dimmed && focus < n_items)
+      if (const AggPdf *p = line_of(focus))
+        PlotHighlightLine(*p);
+
+    // Hover (x 窗口裁剪, 只扫鼠标附近的段)
     if (ImPlot::IsPlotHovered()) {
-      ImPlotPoint mouse = ImPlot::GetPlotMousePos();
-      ImPlotRect limits = ImPlot::GetPlotLimits();
-      double x_range = limits.X.Max - limits.X.Min;
-      double y_range = limits.Y.Max - limits.Y.Min;
-
+      const ImPlotPoint mouse = ImPlot::GetPlotMousePos();
+      const ImPlotRect limits = ImPlot::GetPlotLimits();
       for (int i = 0; i < n_items; ++i) {
-        if (pdfs[i].n < 2)
+        const AggPdf *p = line_of(i);
+        if (!p)
           continue;
-
-        for (size_t j = 0; j + 1 < pdfs[i].n; ++j) {
-          double nx1 = (pdfs[i].x[j] - limits.X.Min) / x_range;
-          double ny1 = (pdfs[i].y[j] - limits.Y.Min) / y_range;
-          double nx2 = (pdfs[i].x[j + 1] - limits.X.Min) / x_range;
-          double ny2 = (pdfs[i].y[j + 1] - limits.Y.Min) / y_range;
-          double nmx = (mouse.x - limits.X.Min) / x_range;
-          double nmy = (mouse.y - limits.Y.Min) / y_range;
-
-          double d_sq = point_to_segment_dist_sq(nmx, nmy, nx1, ny1, nx2, ny2);
-          if (d_sq < min_dist_sq) {
-            min_dist_sq = d_sq;
-            hovered_idx = i;
-          }
+        const double d_sq = nearest_seg_dist_sq(p->x.data(), p->y.data(), p->n_pts, mouse, limits);
+        if (d_sq < min_dist_sq) {
+          min_dist_sq = d_sq;
+          hovered_idx = i;
         }
       }
-    }
-
-    // Note: no visual hover highlight; tooltip is enough and won't fight the focus line.
-
-    // Click detection for dimension selection
-    if (ImPlot::IsPlotHovered() && ImGui::IsMouseClicked(0)) {
-      hovered_idx = -2; // Signal that plot was clicked
+      plot_clicked = ImGui::IsMouseClicked(0);
     }
 
     ImPlot::EndPlot();
   }
 
-  // Tooltip
-  if (hovered_idx >= 0 && min_dist_sq < 0.001) {
+  // Tooltip (无视觉高亮, 不与焦点线打架)
+  if (hovered_idx >= 0 && min_dist_sq < kHoverDistSq) {
+    const AggPdf &p = *DimSlot(dist, dim, hovered_idx);
     ImGui::BeginTooltip();
-    get_tooltip(hovered_idx);
+    ImGui::TextUnformatted(DimName(dist, ui, asset, dim, hovered_idx).c_str());
+    ImGui::Text("n=%llu", static_cast<unsigned long long>(p.n));
+    ImGui::Text("mean=%.4f std=%.4f", p.mean, p.sd());
+    ImGui::Text("skew=%.4f kurt=%.4f", p.skew, p.kurt);
     ImGui::EndTooltip();
   }
 
-  return hovered_idx;
-}
-
-static void RenderPDFByMonth(const Dist &dist, int focus_month_idx, bool need_autofit,
-                             int selected_dimension, int &clicked_dimension) {
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2, 2));
-  ImGui::BeginChild("PDFByMonth", ImVec2(0, 0), false);
-  ImGui::PopStyleVar();
-  ImGui::Text("PDF密度(月度漂移)");
-  ImGui::Separator();
-
-  // Unified check: wait for compute to finish
-  if (dist.compute.status != Dist::Compute::Status::Done || dist.cache.empty()) {
-    ImGui::Text("No data");
-    ImGui::EndChild();
-    return;
-  }
-
-  int n_months = static_cast<int>(dist.cache.size());
-  std::vector<PDFData> pdfs(n_months);
-
-  for (int m = 0; m < n_months; ++m) {
-    const auto &mc = dist.cache[m];
-    if (mc.valid && mc.total.count() >= 10) {
-      mc.total.exportPDF(pdfs[m].x, pdfs[m].y, pdfs[m].n);
-      pdfs[m].label = mc.month;
-      pdfs[m].month_idx = m; // Save original month index
-    }
-  }
-
-  int hovered = RenderPDFPlot("##PDFMonth", pdfs, focus_month_idx, need_autofit, [&](int idx) {
-    const auto &kll = dist.cache[idx].total;
-    ImGui::Text("%s", pdfs[idx].label.c_str());
-    ImGui::Text("n=%llu", static_cast<unsigned long long>(kll.count()));
-    ImGui::Text("mean=%.4f std=%.4f", kll.mean(), std::sqrt(kll.var()));
-    ImGui::Text("skew=%.4f kurt=%.4f", kll.skew(), kll.kurt());
-  });
-
-  // Click detection
-  if (hovered == -2) {
-    clicked_dimension = 0; // MONTH
-  }
-
-  // Highlight border if selected
-  if (selected_dimension == 0) {
-    ImDrawList *draw = ImGui::GetWindowDrawList();
-    ImVec2 p_min = ImGui::GetItemRectMin();
-    ImVec2 p_max = ImGui::GetItemRectMax();
-    draw->AddRect(p_min, p_max, IM_COL32(0, 255, 255, 255), 0.0f, 0, 3.0f);
-  }
-
-  ImGui::EndChild();
-}
-
-static void RenderPDFByWeekday(const Dist &dist, bool need_autofit,
-                               int selected_dimension, int &clicked_dimension) {
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2, 2));
-  ImGui::BeginChild("PDFByWeekday", ImVec2(0, 0), false);
-  ImGui::PopStyleVar();
-  ImGui::Text("PDF密度(周内偏移)");
-  ImGui::Separator();
-
-  // Unified check: wait for compute to finish
-  if (dist.compute.status != Dist::Compute::Status::Done || dist.global_by_weekday.size() != 7) {
-    ImGui::Text("No data");
-    ImGui::EndChild();
-    return;
-  }
-
-  // Use pre-computed global data (no aggregation)
-  const auto &global_weekday = dist.global_by_weekday;
-
-  const char *wd_names[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
-  std::vector<PDFData> pdfs(7);
-
-  for (size_t wd = 0; wd < 7; ++wd) {
-    if (global_weekday[wd].count() >= 10) {
-      global_weekday[wd].exportPDF(pdfs[wd].x, pdfs[wd].y, pdfs[wd].n);
-      pdfs[wd].label = wd_names[wd];
-    }
-  }
-
-  int hovered = RenderPDFPlot("##PDFWeekday", pdfs, -1, need_autofit, [&](int idx) {
-    const auto &kll = global_weekday[idx];
-    ImGui::Text("%s", wd_names[idx]);
-    ImGui::Text("n=%llu", static_cast<unsigned long long>(kll.count()));
-    ImGui::Text("mean=%.4f std=%.4f", kll.mean(), std::sqrt(kll.var()));
-    ImGui::Text("skew=%.4f kurt=%.4f", kll.skew(), kll.kurt());
-  });
-
-  // Click detection
-  if (hovered == -2) {
-    clicked_dimension = 1; // WEEKDAY
-  }
-
-  // Highlight border if selected
-  if (selected_dimension == 1) {
-    ImDrawList *draw = ImGui::GetWindowDrawList();
-    ImVec2 p_min = ImGui::GetItemRectMin();
-    ImVec2 p_max = ImGui::GetItemRectMax();
-    draw->AddRect(p_min, p_max, IM_COL32(0, 255, 255, 255), 0.0f, 0, 3.0f);
-  }
-
-  ImGui::EndChild();
-}
-
-static void RenderPDFByHour(const Dist &dist, bool need_autofit,
-                            int selected_dimension, int &clicked_dimension) {
-  ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2, 2));
-  ImGui::BeginChild("PDFByHour", ImVec2(0, 0), false);
-  ImGui::PopStyleVar();
-  ImGui::Text("PDF密度(日内偏移)");
-  ImGui::Separator();
-
-  // Unified check: wait for compute to finish
-  if (dist.compute.status != Dist::Compute::Status::Done || dist.global_by_hour.size() != 24) {
-    ImGui::Text("No data");
-    ImGui::EndChild();
-    return;
-  }
-
-  // Use pre-computed global data (no aggregation)
-  const auto &global_hour = dist.global_by_hour;
-
-  std::vector<PDFData> pdfs(24);
-
-  for (size_t h = 0; h < 24; ++h) {
-    if (global_hour[h].count() >= 10) {
-      global_hour[h].exportPDF(pdfs[h].x, pdfs[h].y, pdfs[h].n);
-      pdfs[h].label = "Hour " + std::to_string(h);
-    }
-  }
-
-  int hovered = RenderPDFPlot("##PDFHour", pdfs, -1, need_autofit, [&](int idx) {
-    const auto &kll = global_hour[idx];
-    ImGui::Text("Hour %d", idx);
-    ImGui::Text("n=%llu", static_cast<unsigned long long>(kll.count()));
-    ImGui::Text("mean=%.4f std=%.4f", kll.mean(), std::sqrt(kll.var()));
-    ImGui::Text("skew=%.4f kurt=%.4f", kll.skew(), kll.kurt());
-  });
-
-  // Click detection
-  if (hovered == -2) {
-    clicked_dimension = 2; // HOUR
-  }
-
-  // Highlight border if selected
-  if (selected_dimension == 2) {
-    ImDrawList *draw = ImGui::GetWindowDrawList();
-    ImVec2 p_min = ImGui::GetItemRectMin();
-    ImVec2 p_max = ImGui::GetItemRectMax();
-    draw->AddRect(p_min, p_max, IM_COL32(0, 255, 255, 255), 0.0f, 0, 3.0f);
-  }
+  if (plot_clicked)
+    clicked_dimension = dim;
+  if (ui.selected_dimension == dim)
+    DrawSelectedBorder();
 
   ImGui::EndChild();
 }
@@ -1044,11 +487,13 @@ static void RenderPDFByHour(const Dist &dist, bool need_autofit,
 // Assets PDF Plot
 // ============================================================================
 
-static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
-                            int selected_dimension, int &clicked_dimension,
-                            int &hovered_asset_out) {
+// 资产截面: 高亮模式 = hover 到线/点, 或滑条按住中 (焦点 = ui.focus[DIM_ASSETS]); 高亮线置顶,
+// 其余线全资产压暗作背景; 松手/移开即恢复常态. 输出 hovered_line_out (无 hover → -1,
+// 详情面板回落到焦点资产)
+static void RenderAssetsPDF(const Dist &dist, const Asset &asset, const AssetInfo &assetinfo,
+                            DistUIState &ui, int &clicked_dimension, int &hovered_line_out) {
   // Title with tooltip
-  ImGui::Text("资产截面(分布密度 + 分位数偏移)");
+  ImGui::TextUnformatted(kDimTitles[DIM_ASSETS]);
   ImGui::SameLine();
   ImGui::TextDisabled("(?)");
   if (ImGui::IsItemHovered()) {
@@ -1058,71 +503,81 @@ static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
         "分位数一致性尤为重要:\n"
         "不同资产的分位数取值(ICDF)应该尽量靠近, 以保证因子组合阶段分位数的截面一致性\n\n"
         "F_i: CDF; Q_i: 逆CDF; X_i: Feature i\n\n"
-        "偏移量(强调全局差异): 均值校准(最优中心化)的 Wasserstein-L2 偏移距离(积分)");
+        "偏移散点(强调全局差异): 均值校准(最优中心化)的 Wasserstein-L2 偏移距离(积分),\n"
+        "相对上一批末的全局分位在发布侧算好, 随构建逐批收敛");
     ImGui::TextColored(ImVec4(0.7f, 0.9f, 1.0f, 1.0f),
                        "    W2(F_i, F_μ) = || (Q_i - E[X_i]) - (Q_μ - E[X_μ]) ||_2 = || ΔW2_i ||_2");
-    ImGui::Text("\n偏移色(强调局部形状): 中位数校准(最优中心化)的 Wasserstein-L1 偏移向量(不积分), 取Ward with optimal leaf ordering聚类");
-    ImGui::TextColored(ImVec4(0.7f, 0.9f, 1.0f, 1.0f),
-                       "    W1(F_i, F_μ) = || (Q_i - Med[X_i]) - (Q_μ - Med[X_μ]) ||_1 = || ΔW1_i ||_1");
-    ImGui::TextColored(ImVec4(0.7f, 0.9f, 1.0f, 1.0f),
-                       "    cluster_order = optimal_leaf_ordering( Ward({ΔW1_i}, L1) )");
+    ImGui::Text("\n颜色 = 左栏 [染色] 选项 (行业/市值/估值/股息率); W2 散点/hover 为全资产,\n"
+                "PDF 细线只画固定随机子集 (纯顶点预算, 即全市场无偏抽样)\n"
+                "按住顶部滑条 / hover 时高亮该资产, 其余压暗; 松手即恢复");
     ImGui::PopTextWrapPos();
     ImGui::EndTooltip();
   }
   ImGui::Separator();
 
-  // Only show assets in stability (count >= 100)
-  if (dist.compute.status != Dist::Compute::Status::Done || !dist.stability.valid ||
-      dist.stability.asset_idx.empty()) {
-    ImGui::Text("No data (need assets with n >= 100)");
+  // 发布快照: worker 批末算好整条线 (PDF/矩/W2), UI 零计算零重建只画
+  EnsureIndustryCache(ui, asset, assetinfo);
+  EnsureColorCache(ui, asset, assetinfo);
+
+  auto &line_indices = ui.line_indices;
+  line_indices.clear();
+  line_indices.reserve(dist.lines.size());
+  for (size_t i = 0; i < dist.lines.size(); ++i) {
+    if (dist.lines[i].n_pts > 0)
+      line_indices.push_back(i);
+  }
+  const size_t n_valid = line_indices.size();
+
+  if (n_valid == 0) {
+    ImGui::Text("No data (need assets with n >= %zu)", analysis::kMinAssetSamples);
     return;
   }
 
-  // Calculate global data range (across all valid assets) to fix the stability bar
-  // This prevents the "slow zoom out" issue by providing static anchors
-  float global_min_x = 0.0f;
-  float global_max_x = 0.0f;
-  if (dist.global_total.count() > 0) {
-    global_min_x = static_cast<float>(dist.global_total.quantile(0.0));
-    global_max_x = static_cast<float>(dist.global_total.quantile(1.0));
+  // W2 偏移散点: 发布侧算好原始值, 每帧只做 max 归一化. 不 gate: 有值的就画, 无值 (<0,
+  // 首批参考未就绪) 的跳过, 随批次增量出现
+  auto &x_norm = ui.w2_norm;
+  x_norm.resize(n_valid);
+  float w2_max = 0.0f;
+  for (size_t i = 0; i < n_valid; ++i) {
+    x_norm[i] = dist.lines[line_indices[i]].w2;
+    w2_max = std::max(w2_max, x_norm[i]);
   }
-  // Ensure some width
-  if (global_max_x <= global_min_x) {
-    global_min_x -= 1.0f;
-    global_max_x += 1.0f;
-  }
+  const float inv = w2_max > 1e-9f ? 1.0f / w2_max : 1.0f;
+  for (float &v : x_norm)
+    if (v >= 0.0f)
+      v *= inv;
 
-  if (need_autofit) {
+  // 到这里 n_valid > 0 (无线的 No data 路径已提前 return, pending 留到下批): fit 并消费
+  if (ui.fit[DIM_ASSETS]) {
+    ui.fit[DIM_ASSETS] = false;
     ImPlot::SetNextAxesToFit();
   }
 
-  const auto &stab = dist.stability;
-  size_t n_valid = stab.asset_idx.size();
-  int hovered_idx = -1; // index into stability arrays
+  int hovered_idx = -1; // index into line_indices
   double min_dist_sq = 1e9;
   bool plot_clicked = false;
 
+  // 焦点资产: 只在滑条按住时高亮 (松手即恢复常态, 与 hover 同待遇); 无高亮时视为无焦点
+  const bool focus_hl = FocusHighlighting(ui, DIM_ASSETS);
+  const int focus_asset = focus_hl ? FocusAssetOf(dist, ui.focus[DIM_ASSETS]) : -1; // 滑条槽 = lines 下标
+  const bool focus_drawable = focus_asset >= 0 && static_cast<size_t>(focus_asset) < dist.lines.size() &&
+                              dist.lines[focus_asset].n_pts > 0;
+
   if (ImPlot::BeginPlot("##AssetsPDF", ImVec2(-1, -1))) {
+    // x 轴显示刻度 (特征取值), y 轴隐藏 (密度无具体值意义)
     ImPlot::SetupAxes(nullptr, nullptr,
-                      ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoTickLabels,
+                      ImPlotAxisFlags_NoLabel,
                       ImPlotAxisFlags_NoLabel | ImPlotAxisFlags_NoTickLabels);
 
     ImPlotRect limits = ImPlot::GetPlotLimits();
-    double x_range = limits.X.Max - limits.X.Min;
-    double y_range = limits.Y.Max - limits.Y.Min;
-
-    // Use global range for stability mapping
-    double stab_range_len = global_max_x - global_min_x;
 
     // ========================================================================
-    // Phase 1: Hover detection (both PDF lines and stability dots)
+    // Phase 1: Hover detection (both PDF lines and W2 dots)
     // ========================================================================
     if (ImPlot::IsPlotHovered()) {
       ImPlotPoint mouse = ImPlot::GetPlotMousePos();
-      double nmx = (mouse.x - limits.X.Min) / x_range;
-      double nmy = (mouse.y - limits.Y.Min) / y_range;
 
-      // Get mouse position in pixels for stability dot detection
+      // Get mouse position in pixels for dot detection
       ImVec2 mouse_pixels = ImGui::GetMousePos();
 
       // Get fixed plot pixel boundaries (scale invariant)
@@ -1130,14 +585,13 @@ static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
       ImVec2 plot_size = ImPlot::GetPlotSize();
       float dot_y_screen = plot_pos.y + 15.0f; // Fixed: 15px from plot top edge
 
-      // Check stability dots first (top band priority) - use pixel coordinates
+      // Check W2 dots first (top band priority) - use pixel coordinates
       if (std::abs(mouse_pixels.y - dot_y_screen) < 20.0f) {
         float best_dist_px = 15.0f; // 15 pixel threshold
         for (size_t i = 0; i < n_valid; ++i) {
-          // Map data x to screen x (scale invariant linear mapping)
-          double data_x = global_min_x + stab.x_norm[i] * stab_range_len;
-          float norm_x = (data_x - global_min_x) / stab_range_len; // [0, 1]
-          float dot_x_screen = plot_pos.x + norm_x * plot_size.x;
+          if (x_norm[i] < 0.0f)
+            continue;
+          float dot_x_screen = plot_pos.x + x_norm[i] * plot_size.x;
 
           float dx_px = std::abs(mouse_pixels.x - dot_x_screen);
           if (dx_px < best_dist_px) {
@@ -1148,67 +602,52 @@ static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
         }
       }
 
-      // Check PDF lines (if not hovering stability)
+      // Check PDF lines (if not hovering dots; x 窗口裁剪, 只扫鼠标附近的段; 只有画出来的线可 hover)
       if (hovered_idx < 0) {
         for (size_t i = 0; i < n_valid; ++i) {
-          const auto &kll = dist.global_by_asset[stab.asset_idx[i]];
-          const float *px, *py;
-          size_t pn;
-          kll.exportPDF(px, py, pn);
-          if (pn == 0)
+          const auto &ln = dist.lines[line_indices[i]];
+          if (!ln.draw && static_cast<int>(line_indices[i]) != focus_asset)
             continue;
-
-          for (size_t j = 0; j + 1 < pn; ++j) {
-            double nx1 = (px[j] - limits.X.Min) / x_range;
-            double ny1 = (py[j] - limits.Y.Min) / y_range;
-            double nx2 = (px[j + 1] - limits.X.Min) / x_range;
-            double ny2 = (py[j + 1] - limits.Y.Min) / y_range;
-            double d_sq = point_to_segment_dist_sq(nmx, nmy, nx1, ny1, nx2, ny2);
-            if (d_sq < min_dist_sq) {
-              min_dist_sq = d_sq;
-              hovered_idx = static_cast<int>(i);
-            }
+          double d_sq = nearest_seg_dist_sq(ln.x.data(), ln.y.data(), ln.n_pts, mouse, limits);
+          if (d_sq < min_dist_sq) {
+            min_dist_sq = d_sq;
+            hovered_idx = static_cast<int>(i);
           }
         }
       }
     }
 
     // ========================================================================
-    // Phase 2: Draw all PDFs (highlight hovered)
+    // Phase 2: Draw PDF lines
+    // 底层: 常态只画绘制子集 (0.75); 高亮模式 (hover 或滑条拖动) 全资产压到 kDimAlpha 作背景
+    // 置顶: 焦点资产线 (常亮), 再 hover 线 (临时) —— 统一高亮画法, hover 盖在焦点上
     // ========================================================================
+    if (hovered_idx >= 0 && min_dist_sq >= kHoverDistSq)
+      hovered_idx = -1; // 最近线也够不着: 不算 hover
+    const int hovered_line = hovered_idx >= 0 ? static_cast<int>(line_indices[hovered_idx]) : -1;
+    const bool dimmed = hovered_line >= 0 || focus_hl;
+    ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 1.5f);
     for (size_t i = 0; i < n_valid; ++i) {
-      const auto &kll = dist.global_by_asset[stab.asset_idx[i]];
-      const float *x, *y;
-      size_t n;
-      kll.exportPDF(x, y, n);
-      if (n == 0)
+      const int line = static_cast<int>(line_indices[i]);
+      if (line == hovered_line || line == focus_asset)
+        continue; // 置顶层单独画
+      const auto &ln = dist.lines[line];
+      if (!ln.draw && !dimmed)
         continue;
-
-      bool is_hovered = (static_cast<int>(i) == hovered_idx);
-      float t = static_cast<float>(i) / static_cast<float>(n_valid);
-      ImVec4 color = ImPlot::SampleColormap(t, ImPlotColormap_Hot);
-
-      if (is_hovered) {
-        // Highlighted: thick white outline + bright color
-        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 5.0f);
-        ImPlot::SetNextLineStyle(ImVec4(1, 1, 1, 1), 1.0f);
-        ImPlot::PlotLine("##pdf_outline", x, y, static_cast<int>(n));
-        ImPlot::PopStyleVar();
-
-        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 3.0f);
-        ImPlot::SetNextLineStyle(ImVec4(0, 1, 1, 1), 1.0f); // cyan
-        ImPlot::PlotLine("##pdf_hl", x, y, static_cast<int>(n));
-        ImPlot::PopStyleVar();
-      } else {
-        ImPlot::PushStyleVar(ImPlotStyleVar_LineWeight, 1.5f);
-        ImPlot::SetNextLineStyle(color, 1.0f);
-        ImPlot::PlotLine("##pdf", x, y, static_cast<int>(n));
-        ImPlot::PopStyleVar();
-      }
+      ImVec4 color = AssetColor(ui, ln.asset);
+      color.w = dimmed ? kDimAlpha : 0.75f;
+      ImPlot::SetNextLineStyle(color, 1.0f);
+      ImPlot::PlotLine("##pdf", ln.x.data(), ln.y.data(), static_cast<int>(ln.n_pts));
     }
+    ImPlot::PopStyleVar();
+    if (focus_drawable && focus_asset != hovered_line)
+      PlotHighlightLine(dist.lines[focus_asset]);
+    if (hovered_line >= 0)
+      PlotHighlightLine(dist.lines[hovered_line]);
 
     // ========================================================================
-    // Phase 3: Draw stability scatter (overlay on top, scale invariant)
+    // Phase 3: Draw W2 offset scatter (overlay on top, scale invariant)
+    // 发布侧算好的 W2, 随全局分位逐批收敛; 颜色 = 左栏 [染色] 选项
     // ========================================================================
     {
       ImDrawList *draw = ImPlot::GetPlotDrawList();
@@ -1218,43 +657,29 @@ static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
       ImVec2 plot_size = ImPlot::GetPlotSize();
       float y_screen = plot_pos.y + 15.0f; // Fixed: 15px from plot top edge
 
-      // Draw asset dots
+      // Draw asset dots (无 W2 的跳过; 焦点 / hover 点放大置顶, 与折线同一高亮色)
+      int top_a = -1, top_b = -1; // 置顶的 line_indices 下标: 焦点, hover
       for (size_t i = 0; i < n_valid; ++i) {
-        // Map data x to screen x (scale invariant linear mapping)
-        float norm_x = stab.x_norm[i]; // Already normalized [0, 1]
-        float x_screen = plot_pos.x + norm_x * plot_size.x;
-        ImVec2 center(x_screen, y_screen);
-
-        bool is_hovered = (static_cast<int>(i) == hovered_idx);
-
-        if (is_hovered) {
-          // Highlighted: large white outline + cyan fill
-          draw->AddCircleFilled(center, 5.0f, IM_COL32(255, 255, 255, 255));
-          draw->AddCircleFilled(center, 4.0f, IM_COL32(0, 255, 255, 255));
-        } else {
-          ImVec4 color_v4 = ImPlot::SampleColormap(stab.color_t[i], ImPlotColormap_Viridis);
-          ImU32 color = ImGui::ColorConvertFloat4ToU32(color_v4);
-          draw->AddCircleFilled(center, 2.5f, color);
-        }
+        if (x_norm[i] < 0.0f)
+          continue;
+        const int line = static_cast<int>(line_indices[i]);
+        if (line == focus_asset)
+          top_a = static_cast<int>(i);
+        if (static_cast<int>(i) == hovered_idx)
+          top_b = static_cast<int>(i);
+        if (line == focus_asset || static_cast<int>(i) == hovered_idx)
+          continue;
+        ImVec2 center(plot_pos.x + x_norm[i] * plot_size.x, y_screen);
+        ImU32 color = ImGui::ColorConvertFloat4ToU32(AssetColor(ui, dist.lines[line].asset));
+        draw->AddCircleFilled(center, 2.5f, color);
       }
-
-      // Draw reference labels: 0 (min) and max
-      // Format score values (score_min is always 0 for W₂ distance)
-      char buf_max[16];
-      std::snprintf(buf_max, sizeof(buf_max), "%.3f", stab.score_max);
-
-      // Label positions (scale invariant)
-      float x_screen_min = plot_pos.x;
-      float x_screen_max = plot_pos.x + plot_size.x;
-
-      // Use bold font if available
-      ImFont *font = ImGui::GetIO().Fonts->Fonts.Size > 0 ? ImGui::GetIO().Fonts->Fonts[0] : ImGui::GetFont();
-      float font_size = ImGui::GetFontSize();
-
-      draw->AddText(font, font_size, ImVec2(x_screen_min + 5, y_screen + 8), IM_COL32(255, 255, 255, 255), "0");
-
-      ImVec2 text_size = font->CalcTextSizeA(font_size, FLT_MAX, 0.0f, buf_max);
-      draw->AddText(font, font_size, ImVec2(x_screen_max - text_size.x - 5, y_screen + 8), IM_COL32(255, 255, 255, 255), buf_max);
+      for (int top : {top_a, top_b}) {
+        if (top < 0)
+          continue;
+        ImVec2 center(plot_pos.x + x_norm[top] * plot_size.x, y_screen);
+        draw->AddCircleFilled(center, 5.0f, IM_COL32(255, 255, 255, 255));
+        draw->AddCircleFilled(center, 4.0f, IM_COL32(0, 255, 255, 255));
+      }
     }
 
     // Click detection
@@ -1265,51 +690,45 @@ static void RenderAssetsPDF(const Dist &dist, bool need_autofit,
     ImPlot::EndPlot();
   }
 
-  // Output: convert stability index to original asset index
-  if (hovered_idx >= 0 && min_dist_sq < 0.001) {
-    hovered_asset_out = static_cast<int>(stab.asset_idx[hovered_idx]);
-  } else {
-    hovered_asset_out = -1;
-  }
+  // Output: convert draw index to dist.lines index (hovered_idx 已按阈值过滤)
+  hovered_line_out = hovered_idx >= 0 ? static_cast<int>(line_indices[hovered_idx]) : -1;
 
-  // Click detection
-  if (plot_clicked) {
-    clicked_dimension = 3; // ASSETS
-  }
-
-  // Highlight border if selected
-  if (selected_dimension == 3) {
-    ImDrawList *draw = ImGui::GetWindowDrawList();
-    ImVec2 p_min = ImGui::GetItemRectMin();
-    ImVec2 p_max = ImGui::GetItemRectMax();
-    draw->AddRect(p_min, p_max, IM_COL32(0, 255, 255, 255), 0.0f, 0, 3.0f);
-  }
+  if (plot_clicked)
+    clicked_dimension = DIM_ASSETS;
+  if (ui.selected_dimension == DIM_ASSETS)
+    DrawSelectedBorder();
 }
 
 // ============================================================================
-// Hovered Asset Info Panel (displayed in left column)
+// Asset Info Panel (left column): hover 优先, 否则焦点资产 (滑条)
 // ============================================================================
 
-static void RenderHoveredAssetInfo(const Dist &dist, const Asset &asset,
-                                   const AssetInfo &assetinfo, int hovered_asset) {
+static void RenderAssetInfo(const Dist &dist, const Asset &asset,
+                            const AssetInfo &assetinfo, int hovered_line, int focus_asset) {
   // Use remaining height in parent
   float remaining_height = ImGui::GetContentRegionAvail().y;
-  ImGui::BeginChild("HoveredAssetPanel", ImVec2(350, remaining_height), true);
+  ImGui::BeginChild("AssetInfoPanel", ImVec2(350, remaining_height), true);
 
   ImGui::PushFont(ImGui::GetIO().Fonts->Fonts[0]);
-  ImGui::TextUnformatted("[资产详情]");
+  ImGui::TextUnformatted(hovered_line >= 0 ? "[资产详情: hover]" : "[资产详情: 焦点]");
   ImGui::PopFont();
   ImGui::Separator();
 
-  if (hovered_asset < 0 || static_cast<size_t>(hovered_asset) >= asset.items.size() ||
-      static_cast<size_t>(hovered_asset) >= dist.global_by_asset.size()) {
-    ImGui::TextDisabled("(hover on PDF/dot)");
+  // 重算后 lines 被整体换新, hover 残留下标可能指向未发布的线 → 一并挡掉
+  auto showable = [&](int line) {
+    return line >= 0 && static_cast<size_t>(line) < dist.lines.size() &&
+           dist.lines[line].n_pts > 0 &&
+           static_cast<size_t>(dist.lines[line].asset) < asset.items.size();
+  };
+  const int line = showable(hovered_line) ? hovered_line : (showable(focus_asset) ? focus_asset : -1);
+  if (line < 0) {
+    ImGui::TextDisabled("(hover on PDF/dot, or pick asset with the slider)");
     ImGui::EndChild();
     return;
   }
 
-  const auto &asset_item = asset.items[hovered_asset];
-  const auto &kll = dist.global_by_asset[hovered_asset];
+  const auto &ln = dist.lines[line];
+  const auto &asset_item = asset.items[ln.asset];
 
   // Get real-time info from AssetInfo
   std::string exchange_lower = asset_item.exchange;
@@ -1355,57 +774,47 @@ static void RenderHoveredAssetInfo(const Dist &dist, const Asset &asset,
     }
   };
 
-  if (ImGui::BeginTable("StatsTable", 2, ImGuiTableFlags_SizingFixedFit)) {
+  if (ImGui::BeginTable("StatsTable", 2,
+                        ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable |
+                            ImGuiTableFlags_NoSavedSettings)) {
     ImGui::TableSetupColumn("Col1", ImGuiTableColumnFlags_WidthFixed, 160);
     ImGui::TableSetupColumn("Col2", ImGuiTableColumnFlags_WidthFixed, 160);
 
     // Row 1: n | PE
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    ImGui::Text("样本数 = %llu", static_cast<unsigned long long>(kll.count()));
+    ImGui::Text("样本数 = %llu", static_cast<unsigned long long>(ln.n));
     ImGui::TableSetColumnIndex(1);
     ImGui::Text("PE = %s", stock_info ? fmt_val(stock_info->peTTM).c_str() : "--");
 
     // Row 2: Mean | PB
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    ImGui::Text("均值 = %.4f", kll.mean());
+    ImGui::Text("均值 = %.4f", ln.mean);
     ImGui::TableSetColumnIndex(1);
     ImGui::Text("PB = %s", stock_info ? fmt_val(stock_info->pbMRQ).c_str() : "--");
 
     // Row 3: Var | PS
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    ImGui::Text("方差 = %.4f", kll.var());
+    ImGui::Text("方差 = %.4f", ln.var);
     ImGui::TableSetColumnIndex(1);
     ImGui::Text("PS = %s", stock_info ? fmt_val(stock_info->psTTM).c_str() : "--");
 
     // Row 4: Skew | PCF
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    ImGui::Text("偏度 = %.3f", kll.skew());
+    ImGui::Text("偏度 = %.3f", ln.skew);
     ImGui::TableSetColumnIndex(1);
     ImGui::Text("PCF = %s", stock_info ? fmt_val(stock_info->pcfNcfTTM).c_str() : "--");
 
-    // Row 5: Kurt
+    // Row 5: Kurt | 行业
     ImGui::TableNextRow();
     ImGui::TableSetColumnIndex(0);
-    ImGui::Text("峰度 = %.3f", kll.kurt());
-
-    // Row 6: W2 Distance (if available)
-    ImGui::TableNextRow();
-    ImGui::TableSetColumnIndex(0);
-    ImGui::Text("W2 = %.4f", dist.stability.valid && hovered_asset >= 0
-                                 ? [&]() {
-                                     // Find stability index for this asset
-                                     for (size_t i = 0; i < dist.stability.asset_idx.size(); ++i) {
-                                       if (dist.stability.asset_idx[i] == static_cast<size_t>(hovered_asset)) {
-                                         return dist.stability.x_norm[i] * dist.stability.score_max;
-                                       }
-                                     }
-                                     return 0.0f;
-                                   }()
-                                 : 0.0f);
+    ImGui::Text("峰度 = %.3f", ln.kurt);
+    ImGui::TableSetColumnIndex(1);
+    ImGui::Text("行业 = %s",
+                stock_info && !stock_info->ind_name.empty() ? stock_info->ind_name.c_str() : "--");
 
     ImGui::EndTable();
   }
@@ -1426,25 +835,30 @@ void RenderTabDist(DistService *service, SharedData &data, DistUIState &ui) {
     input_map_configured = true;
   }
 
-  // Auto-start coroutine
+  // Auto-start worker thread
   if (!service->is_running()) {
-    service->StartCompute(data.coromgr, data);
+    service->Start(data);
   }
 
   auto &dist = data.dist;
 
-  // Trigger autofit when compute just finished
-  static auto last_status = dist.compute.status;
-  if (last_status != Dist::Compute::Status::Done &&
-      dist.compute.status == Dist::Compute::Status::Done) {
-    ui.need_autofit = true;
-  }
-  last_status = dist.compute.status;
+  // 流式维护 x/y range: epoch 变了 (= 数据变了) 就 autofit 一次, 稳态把缩放还给用户.
+  // epoch 跨构建单调 (reset/clear/每批发布都 +1), 换特征时 reset→publish 哪怕发生在两帧
+  // 之间也不会被看成"没变" (归零版单批区间每次都停在 1, 会漏), 也不依赖 status 转移.
+  // 置位后由各维图在画上数据那帧自行消费 (见 DistUIState::fit)
+  const uint64_t cur_epoch = dist.epoch.load(std::memory_order_acquire);
+  if (cur_epoch != ui.last_epoch)
+    for (bool &f : ui.fit)
+      f = true;
+  ui.last_epoch = cur_epoch;
+
+  // 渲染帧内持锁: worker 块末/批末短锁发布, UI 读快照与聚合槽与其互斥
+  std::lock_guard<std::mutex> dist_lock(dist.mutex);
 
   // Integrity (auto-fit height)
   float integrity_height = ImGui::GetTextLineHeightWithSpacing() + ImGui::GetStyle().WindowPadding.y * 1.5;
   ImGui::BeginChild("IntegrityBar", ImVec2(0, integrity_height), true);
-  RenderIntegrity(dist.result.integrity);
+  RenderIntegrity(dist.integrity);
   ImGui::EndChild();
 
   // Window control (auto-fit height: 2 rows + padding)
@@ -1453,18 +867,15 @@ void RenderTabDist(DistService *service, SharedData &data, DistUIState &ui) {
   RenderWindowControl(service, data, ui);
   ImGui::EndChild();
 
-  // Track hovered asset across frames
-  static int hovered_asset = -1;
-
-  // Main content: Left (Moments + Asset Info) + Right (PDFs)
+  // Main content: Left (Color Mode + Asset Info) + Right (PDFs)
   float content_height = ImGui::GetContentRegionAvail().y;
   ImGui::Columns(2, "MainCols", true);
   ImGui::SetColumnWidth(0, 350);
 
-  // Left column: Moments Panel (auto-height) + Hovered Asset Info (remaining)
+  // Left column: Color Mode Selector + Asset Info (hover 优先, 否则焦点资产; 剩余空间)
   ImGui::BeginChild("LeftSection", ImVec2(0, content_height), false);
-  RenderMomentsPanel(dist, ui.selected_dimension, ui.focus_month_idx);
-  RenderHoveredAssetInfo(dist, data.asset, data.assetinfo, hovered_asset);
+  RenderColorModeSelector(ui, data.asset, data.assetinfo);
+  RenderAssetInfo(dist, data.asset, data.assetinfo, ui.hovered_line, FocusAssetOf(dist, ui.focus[DIM_ASSETS]));
   ImGui::EndChild();
 
   ImGui::NextColumn();
@@ -1482,27 +893,23 @@ void RenderTabDist(DistService *service, SharedData &data, DistUIState &ui) {
   // Track clicked dimension (-1 = none clicked)
   int clicked_dimension = -1;
 
-  // PDF by Month (focus month only)
-  RenderPDFByMonth(dist, ui.focus_month_idx, ui.need_autofit, ui.selected_dimension, clicked_dimension);
-  ImGui::NextColumn();
-
-  // PDF by Weekday (global)
-  RenderPDFByWeekday(dist, ui.need_autofit, ui.selected_dimension, clicked_dimension);
-  ImGui::NextColumn();
-
-  // PDF by Hour (global)
-  RenderPDFByHour(dist, ui.need_autofit, ui.selected_dimension, clicked_dimension);
+  // 三个聚合维度: 月度漂移 | 周内偏移 | 日内偏移 (同一渲染, 各自焦点)
+  for (int dim = DIM_MONTH; dim <= DIM_TOD; ++dim) {
+    if (dim != DIM_MONTH)
+      ImGui::NextColumn();
+    RenderPDFByDim(dist, ui, data.asset, dim, clicked_dimension);
+  }
 
   ImGui::Columns(1);
   ImGui::PopStyleVar();
   ImGui::EndChild();
 
-  // Bottom: Assets PDF (outputs hovered_asset)
+  // Bottom: Assets PDF (outputs ui.hovered_line)
   ImGui::BeginChild("AssetsPDFSection", ImVec2(0, 0), true);
-  RenderAssetsPDF(dist, ui.need_autofit, ui.selected_dimension, clicked_dimension, hovered_asset);
+  RenderAssetsPDF(dist, data.asset, data.assetinfo, ui, clicked_dimension, ui.hovered_line);
   ImGui::EndChild();
 
-  // Update selected dimension if any plot was clicked
+  // 点图 → 选中该维度 (顶部滑条切到它的焦点)
   if (clicked_dimension >= 0) {
     ui.selected_dimension = clicked_dimension;
   }
@@ -1510,13 +917,13 @@ void RenderTabDist(DistService *service, SharedData &data, DistUIState &ui) {
   ImGui::EndChild();
 
   ImGui::Columns(1);
-
-  // Clear autofit flag after all plots rendered
-  ui.need_autofit = false;
 }
 
 void StopTabDist(DistService *service, SharedData &data) {
-  service->StopCompute(data.coromgr, data);
+  // 切走 tab: 只中断在跑构建, 内存与 worker 保留 (任务级回收在 OnCollapse 的 Shutdown);
+  // 切回时 Idle/Cancelled 自动重算, Done 的结果直接复用
+  service->RequestCancel();
+  (void)data;
 }
 
 } // namespace GUI::Features

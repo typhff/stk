@@ -6,7 +6,6 @@
 #include "gui/Gui.hpp"
 #include "gui/Tasks.hpp"
 #include "gui/task_icon_bar/TaskIconBar.hpp"
-#include "gui/task_terminal/TaskTerminal.hpp"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -16,53 +15,39 @@
 #include <chrono>
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <thread>
 
 namespace GUI {
 
-// Global pointer for error callback logging
-static TaskTerminal *g_terminal = nullptr;
-
 // GLFW error callback
 void glfw_error_callback(int error, const char *description) {
-  char buffer[512];
-  snprintf(buffer, sizeof(buffer), "GLFW Error %d: %s", error, description);
-  if (g_terminal) {
-    g_terminal->AddLine(buffer);
-  }
+  std::fprintf(stderr, "GLFW Error %d: %s\n", error, description);
 }
 
 int RunGUI() {
   // Initialize shared data (contains everything)
   SharedData data;
 
-  // Setup global state for logging
-  g_terminal = &data.terminal;
-
   // Setup config reinit callback
   data.config.reinit_callback = [&data]() {
     data.request_reinit = true;
   };
 
-  // Create GUI tasks (Init 在其中按顺序立即触发, 后台检查无需等待手动打开页面)
-  auto tasks = GUI::CreateAllTasks(data);
-
-  // Track selected task
-  int selected_task = 0;
-  if (!tasks.empty()) {
-    tasks[selected_task].OnExpand();
-  }
+  // Create GUI tasks (Init 在其中按顺序立即触发, 后台检查无需等待手动打开页面;
+  // 选中态在 TaskTree 内, 默认选中并展开首个任务)
+  auto tree = GUI::CreateAllTasks(data);
 
   // Print startup banner
-  data.terminal.AddLine("=== Launching GUI ===", Color::Green());
-  data.terminal.AddLine("平台窗口库 : Linux(Wayland/X11), macOS(Cocoa), Windows(Win32)", Color::Green());
-  data.terminal.AddLine("跨平台窗口管理库 : GLFW (Graphics Library Framework)", Color::Green());
-  data.terminal.AddLine("GPU 渲染库 : OpenGL", Color::Green());
-  data.terminal.AddLine("UI库(即时模式) : ImGui", Color::Green());
-  data.terminal.AddLine("绘图库 : ImPlot", Color::Green());
+  std::cout << "=== Launching GUI ===\n"
+            << "平台窗口库 : Linux(Wayland/X11), macOS(Cocoa), Windows(Win32)\n"
+            << "跨平台窗口管理库 : GLFW (Graphics Library Framework)\n"
+            << "GPU 渲染库 : OpenGL\n"
+            << "UI库(即时模式) : ImGui\n"
+            << "绘图库 : ImPlot\n";
   char init_msg[256];
   snprintf(init_msg, sizeof(init_msg), "GUI initialized (OpenGL backend, %.0f FPS)", TARGET_FPS);
-  data.terminal.AddLine(init_msg, Color::Blue());
+  std::cout << init_msg << std::endl;
 
   // Initialize icon bar with network monitoring
   TaskIconBar::InitIconBar(data.coromgr);
@@ -80,7 +65,6 @@ int RunGUI() {
       fprintf(stderr, "ERROR: Failed to initialize GLFW (code %d)\n", err_code);
     }
     fprintf(stderr, "Hint: Check DISPLAY environment variable and X Server status\n");
-    data.terminal.AddLine("Failed to initialize GLFW");
     return 1;
   }
 
@@ -110,7 +94,6 @@ int RunGUI() {
       fprintf(stderr, "ERROR: Failed to create GLFW window (code %d)\n", err_code);
     }
     fprintf(stderr, "Hint: Check OpenGL drivers and X Server compatibility\n");
-    data.terminal.AddLine("Failed to create GLFW window");
     glfwTerminate();
     return 1;
   }
@@ -151,7 +134,7 @@ int RunGUI() {
   char config_msg[256];
   snprintf(config_msg, sizeof(config_msg), "Font: %.1fpx (base: %.1f, DPI: %.2f, physical pixels)",
            font_size, base_font_size, dpi_scale);
-  data.terminal.AddLine(config_msg, Color::Blue());
+  std::cout << config_msg << std::endl;
 
   // Load font with RasterizerDensity
   ImFontConfig config;
@@ -170,28 +153,20 @@ int RunGUI() {
   // Main loop
   while (!glfwWindowShouldClose(window)) {
     double frame_start = 0.0;
+    const double frame_time = data.high_performance_mode ? COMPUTE_FRAME_TIME : FRAME_TIME;
 
     // Check for reinit request (triggered by config save)
     if (data.request_reinit) {
-      data.terminal.AddLine("=== Reinitializing GUI (config changed) ===", Color::Yellow());
+      std::cout << "=== Reinitializing GUI (config changed) ===" << std::endl;
 
       // Cleanup and recreate all tasks and state
-      GUI::ReinitAllTasks(tasks, selected_task, data);
+      GUI::ReinitAllTasks(tree, data);
 
-      data.terminal.AddLine("GUI reinitialized successfully", Color::Green());
+      std::cout << "GUI reinitialized successfully" << std::endl;
     }
 
-    // High Performance Mode: GUI sleeps 1 second, all CPU for compute tasks
-    if (data.high_performance_mode) {
-      std::this_thread::sleep_for(std::chrono::seconds(1)); // 1 FPS
-      glfwPollEvents();
-      data.coromgr.Poll();
-      continue; // Skip rendering entirely
-    }
-
-    // Normal Mode: Full GUI rendering
     if constexpr (HIGH_FPS_ON_EVENTS) {
-      glfwWaitEventsTimeout(FRAME_TIME);
+      glfwWaitEventsTimeout(frame_time);
     } else {
       frame_start = glfwGetTime();
       glfwPollEvents();
@@ -203,10 +178,15 @@ int RunGUI() {
     // Start frame
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplGlfw_NewFrame();
+    // 后端在有焦点时即使光标不在客户区 (拖标题栏) 也轮询 glfwGetCursorPos 喂给 ImGui,
+    // 快速拖窗时窗口位置滞后 → 坐标瞬间落进客户区误触 hover. 未按键时出客户区即视为鼠标离开
+    // (按着键放行: 窗内起手的拖拽拖出窗外仍要跟手)
+    if (!glfwGetWindowAttrib(window, GLFW_HOVERED) && !ImGui::IsAnyMouseDown())
+      ImGui::GetIO().AddMousePosEvent(-FLT_MAX, -FLT_MAX);
     ImGui::NewFrame();
 
     // Draw GUI layout (shared business logic)
-    GUI::DrawGUILayout(data, tasks, selected_task);
+    GUI::DrawGUILayout(data, tree);
 
     // Render
     ImGui::Render();
@@ -224,8 +204,8 @@ int RunGUI() {
     if constexpr (!HIGH_FPS_ON_EVENTS) {
       double frame_end = glfwGetTime();
       double elapsed = frame_end - frame_start;
-      if (elapsed < FRAME_TIME) {
-        auto sleep_duration = std::chrono::duration<double>(FRAME_TIME - elapsed);
+      if (elapsed < frame_time) {
+        auto sleep_duration = std::chrono::duration<double>(frame_time - elapsed);
         std::this_thread::sleep_for(sleep_duration);
       }
     }
@@ -233,7 +213,6 @@ int RunGUI() {
 
   // Cleanup
   TaskIconBar::CleanupIconBar();
-  g_terminal = nullptr;
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImPlot::DestroyContext();

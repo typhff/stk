@@ -22,13 +22,12 @@ namespace L2 {
 
 inline constexpr size_t DEFAULT_ENCODER_ORDER_SIZE = 200000; // 逐笔合并(增删改成交), encoder/decoder 缓冲上限
 
-// LimitOrderBook 内部容量 (order_lookup_/order_memory_pool_ 初始预留).
-// 与 DEFAULT_ENCODER_ORDER_SIZE 分开: 后者是单资产单日逐笔数的安全上限
-// (给 encoder/decoder 缓冲用), 但 LOB 是 5892 只资产各自常驻整个进程生命周期
-// (每天只 clear() 计数, 不释放容量) —— 按 200000 预留 × 5892 会把 108GB 的
-// 虚拟预留逐步坐实成 RSS. 多数股票单日逐笔数远小于此; BumpPool 超容量会
-// 自动 expand_storage() 扩容 (不截断数据), 调小只影响"预留多少", 不影响正确性.
-inline constexpr size_t LOB_ORDER_CAPACITY = 30000;
+// LimitOrderBook 委托表 (OrderTable) 初始预留: 槽数 = next_pow2(2 × 本值), 32 B/槽.
+//
+// LOB 是每 worker 一个的复用工作区 (非每资产常驻, 见 sequential_worker), 所以
+// 按"最忙资产的单日逐笔数"奢侈预留 (每 worker 64MB, ×W 而非 ×A). 每日再按当日
+// 事件数 reserve_orders 收窄在用表长; 事件数超过预留时表会在空表状态下扩容 (不截断).
+inline constexpr size_t LOB_ORDER_CAPACITY = 1000000;
 
 // Data Struct
 inline constexpr int BLEN = 100;            // default length for Cbuffers (feature computation)
@@ -262,6 +261,25 @@ constexpr ColumnMeta Snapshot_Schema[] = {
     {"ask_order_id",      32  },// "订单id"},
   };
 // clang-format on
+
+// 按列名查位宽 — 编解码两侧都要用. 放在表自己身边而不是各自的头里: 从前
+// encoder / decoder 的头各存了一份一模一样的定义, 于是任何 TU 只要同时
+// include 这两个头就是重定义错误 (编码流水线要读回自己刚写的 .bin 时撞上).
+constexpr size_t find_column_index(const ColumnMeta *schema, size_t schema_size, std::string_view column_name) {
+  for (size_t i = 0; i < schema_size; ++i) {
+    if (schema[i].column_name == column_name) {
+      return i;
+    }
+  }
+  return schema_size; // Return invalid index if not found
+}
+
+constexpr uint8_t get_column_bitwidth(const ColumnMeta *schema, size_t schema_size, std::string_view column_name) {
+  size_t index = find_column_index(schema, schema_size, column_name);
+  return (index < schema_size) ? schema[index].bit_width : 0;
+}
+
+constexpr size_t SCHEMA_SIZE = sizeof(Snapshot_Schema) / sizeof(Snapshot_Schema[0]);
 
 //========================================================================================
 // MARKET CLASSIFICATION AND EXCHANGE TYPES

@@ -10,14 +10,12 @@
 #include <vector>
 
 // ============================================================================
-// Normalization
+// Normalization (TS 方向)
 // ============================================================================
 //
-// 张量维度: [asset, time, features]
-//
-// 方向:
-//   - ts (TimeSeries):     单个 asset 时间序列，expanding 统计量
-//   - cs (CrossSectional): 某时刻所有 asset，batch 统计量
+// 单个 asset 时间序列的 expanding 统计量归一化 (只用历史, 因果).
+// 截面归一化不在这里: 截面走生产同一套 cs::{Tf, Method} (features/Method/CS.hpp),
+// 探索里验证的截面变换必须就是能落盘的算子.
 //
 // ============================================================================
 
@@ -28,14 +26,14 @@ namespace math::normalize {
 // ============================================================================
 
 namespace meta {
-inline constexpr ParamMeta clip[]   = {{"k", 3.0f, 1.0f, 10.0f}};
+inline constexpr ParamMeta clip[] = {{"k", 3.0f, 1.0f, 10.0f}};
 inline constexpr ParamMeta winsor[] = {{"pct", 0.05f, 0.01f, 0.25f}};
-inline constexpr ParamMeta power[]  = {{"α", 0.5f, 0.1f, 2.0f}};
-inline constexpr ParamMeta log[]    = {{"base", 0.0f, 0.0f, 10.0f}};
-inline constexpr ParamMeta scale[]  = {{"scale", 1.0f, 0.1f, 10.0f}};  // asinh, tanh
+inline constexpr ParamMeta power[] = {{"α", 0.5f, 0.1f, 2.0f}};
+inline constexpr ParamMeta log[] = {{"base", 0.0f, 0.0f, 10.0f}};
+inline constexpr ParamMeta scale[] = {{"scale", 1.0f, 0.1f, 10.0f}}; // asinh, tanh
 inline constexpr ParamMeta period[] = {{"period", 1.0f, 0.1f, 100.0f}};
 inline constexpr ParamMeta robust[] = {{"mad", 1.4826f, 1.0f, 3.0f}};
-inline constexpr ParamMeta iqr[]    = {{"q_lo", 0.25f, 0.0f, 0.5f}, {"q_hi", 0.75f, 0.5f, 1.0f}};
+inline constexpr ParamMeta iqr[] = {{"q_lo", 0.25f, 0.0f, 0.5f}, {"q_hi", 0.75f, 0.5f, 1.0f}};
 } // namespace meta
 
 // ============================================================================
@@ -50,25 +48,25 @@ struct MethodDef {
 };
 
 inline constexpr MethodDef g_methods[] = {
-    {NormMethod::NONE,            "无",      nullptr,      0},
-    {NormMethod::ZSCORE,          "ZSCORE",  nullptr,      0},
-    {NormMethod::ROBUST_ZSCORE,   "ROBUST",  meta::robust, 1},
-    {NormMethod::IQR_ZSCORE,      "IQR",     meta::iqr,    2},
-    {NormMethod::RANK,            "RANK",    nullptr,      0},
-    {NormMethod::RANK_ZSCORE,     "RANK_Z",  nullptr,      0},
-    {NormMethod::CLIP,            "CLIP",    meta::clip,   1},
-    {NormMethod::WINSOR,          "WINSOR",  meta::winsor, 1},
-    {NormMethod::LOG,             "LOG",     meta::log,    1},
-    {NormMethod::POWER,           "POWER",   meta::power,  1},
-    {NormMethod::ASINH,           "ASINH",   meta::scale,  1},
-    {NormMethod::TANH,            "TANH",    meta::scale,  1},
-    {NormMethod::SINCOS,          "SINCOS",  meta::period, 1},
-    {NormMethod::LOG_ZSCORE,      "LOG_Z",   meta::log,    1},
-    {NormMethod::POWER_ZSCORE,    "POW_Z",   meta::power,  1},
-    {NormMethod::ASINH_ZSCORE,    "ASH_Z",   meta::scale,  1},
-    {NormMethod::CLIP_ZSCORE,     "CLP_Z",   meta::clip,   1},
-    {NormMethod::WINSOR_ZSCORE,   "WIN_Z",   meta::winsor, 1},
-    {NormMethod::CLIP_LOG_ZSCORE, "CLG_Z",   meta::clip,   1},
+    {NormMethod::NONE, "无", nullptr, 0},
+    {NormMethod::ZSCORE, "ZSCORE", nullptr, 0},
+    {NormMethod::ROBUST_ZSCORE, "ROBUST", meta::robust, 1},
+    {NormMethod::IQR_ZSCORE, "IQR", meta::iqr, 2},
+    {NormMethod::RANK, "RANK", nullptr, 0},
+    {NormMethod::RANK_ZSCORE, "RANK_Z", nullptr, 0},
+    {NormMethod::CLIP, "CLIP", meta::clip, 1},
+    {NormMethod::WINSOR, "WINSOR", meta::winsor, 1},
+    {NormMethod::LOG, "LOG", meta::log, 1},
+    {NormMethod::POWER, "POWER", meta::power, 1},
+    {NormMethod::ASINH, "ASINH", meta::scale, 1},
+    {NormMethod::TANH, "TANH", meta::scale, 1},
+    {NormMethod::SINCOS, "SINCOS", meta::period, 1},
+    {NormMethod::LOG_ZSCORE, "LOG_Z", meta::log, 1},
+    {NormMethod::POWER_ZSCORE, "POW_Z", meta::power, 1},
+    {NormMethod::ASINH_ZSCORE, "ASH_Z", meta::scale, 1},
+    {NormMethod::CLIP_ZSCORE, "CLP_Z", meta::clip, 1},
+    {NormMethod::WINSOR_ZSCORE, "WIN_Z", meta::winsor, 1},
+    {NormMethod::CLIP_LOG_ZSCORE, "CLG_Z", meta::clip, 1},
 };
 inline constexpr size_t g_method_count = sizeof(g_methods) / sizeof(g_methods[0]);
 
@@ -525,209 +523,6 @@ inline void clip_log_zscore(std::span<const float> x, std::span<float> out,
 } // namespace ts
 
 // ============================================================================
-// CrossSectional (CS方向): batch 统计量
-// ============================================================================
-// 输入: x[a] (某时刻所有 asset)
-// 规则: 可用当前截面全部数据
-
-namespace cs {
-
-// 按需计算，避免不必要的开销
-struct MeanStd {
-  float mean = 0.0f, std = 1.0f;
-};
-
-inline MeanStd mean_std(std::span<const float> x) {
-  MeanStd s;
-  const size_t n = x.size();
-  if (n == 0)
-    return s;
-  double sum = 0.0;
-  for (size_t i = 0; i < n; ++i)
-    sum += x[i];
-  s.mean = static_cast<float>(sum / n);
-  double var = 0.0;
-  for (size_t i = 0; i < n; ++i) {
-    double d = x[i] - s.mean;
-    var += d * d;
-  }
-  s.std = static_cast<float>(std::sqrt(var / n));
-  if (s.std < 1e-10f)
-    s.std = 1.0f;
-  return s;
-}
-
-struct MedianIQR {
-  float median = 0.0f, iqr = 1.0f;
-};
-
-inline MedianIQR median_iqr(std::span<const float> x, std::vector<float> &buf, float q_lo = 0.25f, float q_hi = 0.75f) {
-  MedianIQR s;
-  const size_t n = x.size();
-  if (n == 0)
-    return s;
-  buf.assign(x.begin(), x.end());
-  // nth_element for Q1, median, Q3 - O(n) each
-  size_t i_med = n / 2;
-  std::nth_element(buf.begin(), buf.begin() + i_med, buf.end());
-  s.median = buf[i_med];
-  size_t i_q1 = static_cast<size_t>(q_lo * (n - 1));
-  size_t i_q3 = static_cast<size_t>(q_hi * (n - 1));
-  std::nth_element(buf.begin(), buf.begin() + i_q1, buf.end());
-  std::nth_element(buf.begin(), buf.begin() + i_q3, buf.end());
-  s.iqr = buf[i_q3] - buf[i_q1];
-  if (s.iqr < 1e-10f)
-    s.iqr = 1.0f;
-  return s;
-}
-
-inline float compute_mad(std::span<const float> x, float median, std::vector<float> &buf, float mad_scale = 1.4826f) {
-  const size_t n = x.size();
-  if (n == 0)
-    return 1.0f;
-  buf.resize(n);
-  for (size_t i = 0; i < n; ++i)
-    buf[i] = std::abs(x[i] - median);
-  std::nth_element(buf.begin(), buf.begin() + n / 2, buf.end());
-  float m = buf[n / 2] * mad_scale;
-  return (m < 1e-10f) ? 1.0f : m;
-}
-
-// --- 方法 ---
-
-inline void zscore(std::span<const float> x, std::span<float> out) {
-  auto s = mean_std(x);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < x.size(); ++i)
-    out[i] = (x[i] - s.mean) * inv;
-}
-
-inline void robust_zscore(std::span<const float> x, std::span<float> out, float mad_scale = 1.4826f) {
-  std::vector<float> buf;
-  auto mi = median_iqr(x, buf);
-  float mad = compute_mad(x, mi.median, buf, mad_scale);
-  float inv = 1.0f / mad;
-  for (size_t i = 0; i < x.size(); ++i)
-    out[i] = (x[i] - mi.median) * inv;
-}
-
-inline void iqr_zscore(std::span<const float> x, std::span<float> out, float q_lo = 0.25f, float q_hi = 0.75f) {
-  std::vector<float> buf;
-  auto mi = median_iqr(x, buf, q_lo, q_hi);
-  float inv = 1.0f / mi.iqr;
-  for (size_t i = 0; i < x.size(); ++i)
-    out[i] = (x[i] - mi.median) * inv;
-}
-
-inline void rank(std::span<const float> x, std::span<float> out) {
-  const size_t n = x.size();
-  if (n == 0)
-    return;
-  if (n == 1) {
-    out[0] = 0.5f;
-    return;
-  }
-
-  std::vector<size_t> idx(n);
-  for (size_t i = 0; i < n; ++i)
-    idx[i] = i;
-  std::sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return x[a] < x[b]; });
-
-  float inv = 1.0f / (n - 1);
-  size_t i = 0;
-  while (i < n) {
-    size_t j = i + 1;
-    while (j < n && x[idx[j]] == x[idx[i]])
-      ++j;
-    // 平均排名映射到 [0, 1]
-    float r = (static_cast<float>(i + j - 1) * 0.5f) * inv;
-    for (size_t k = i; k < j; ++k)
-      out[idx[k]] = r;
-    i = j;
-  }
-}
-
-inline void rank_zscore(std::span<const float> x, std::span<float> out) {
-  rank(x, out);
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = inv_normal_cdf(out[i]);
-}
-
-inline void clip(std::span<const float> x, std::span<float> out, float k) {
-  auto s = mean_std(x);
-  float lo = s.mean - k * s.std, hi = s.mean + k * s.std;
-  for (size_t i = 0; i < x.size(); ++i)
-    out[i] = std::clamp(x[i], lo, hi);
-}
-
-inline void winsor(std::span<const float> x, std::span<float> out, float pct) {
-  const size_t n = x.size();
-  if (n == 0)
-    return;
-  std::vector<float> buf(x.begin(), x.end());
-  size_t lo_idx = static_cast<size_t>(pct * (n - 1));
-  size_t hi_idx = static_cast<size_t>((1.0f - pct) * (n - 1));
-  std::nth_element(buf.begin(), buf.begin() + lo_idx, buf.end());
-  float lo = buf[lo_idx];
-  std::nth_element(buf.begin(), buf.begin() + hi_idx, buf.end());
-  float hi = buf[hi_idx];
-  for (size_t i = 0; i < n; ++i)
-    out[i] = std::clamp(x[i], lo, hi);
-}
-
-// 复合
-
-inline void clip_zscore(std::span<const float> x, std::span<float> out, float k) {
-  zscore(x, out);
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = std::clamp(out[i], -k, k);
-}
-
-inline void log_zscore(std::span<const float> x, std::span<float> out, float base = 0.0f) {
-  pw_log(x, out, base);
-  auto s = mean_std(out);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = (out[i] - s.mean) * inv;
-}
-
-inline void power_zscore(std::span<const float> x, std::span<float> out, float alpha) {
-  pw_power(x, out, alpha);
-  auto s = mean_std(out);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = (out[i] - s.mean) * inv;
-}
-
-inline void asinh_zscore(std::span<const float> x, std::span<float> out, float scale) {
-  pw_asinh(x, out, scale);
-  auto s = mean_std(out);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = (out[i] - s.mean) * inv;
-}
-
-inline void winsor_zscore(std::span<const float> x, std::span<float> out, float pct) {
-  winsor(x, out, pct);
-  auto s = mean_std(out);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = (out[i] - s.mean) * inv;
-}
-
-inline void clip_log_zscore(std::span<const float> x, std::span<float> out,
-                            float k, float base = 0.0f) {
-  clip(x, out, k);
-  pw_log(out, out, base);
-  auto s = mean_std(out);
-  float inv = 1.0f / s.std;
-  for (size_t i = 0; i < out.size(); ++i)
-    out[i] = (out[i] - s.mean) * inv;
-}
-
-} // namespace cs
-
-// ============================================================================
 // 统一入口
 // ============================================================================
 
@@ -795,78 +590,7 @@ inline void apply_ts(std::span<const float> x, std::span<float> out,
     ts::winsor_zscore(x, out, p[0], min_n);
     break;
   case NormMethod::CLIP_LOG_ZSCORE:
-    ts::clip_log_zscore(x, out, p[0], 0.0f, min_n);  // base 固定为 0 (ln)
-    break;
-  default:
-    std::copy(x.begin(), x.end(), out.begin());
-    break;
-  }
-}
-
-// CS方向: 对某时刻所有 asset
-inline void apply_cs(std::span<const float> x, std::span<float> out,
-                     NormMethod m, const Operator &p) {
-  assert(x.size() == out.size());
-  if (x.empty())
-    return;
-
-  switch (m) {
-  case NormMethod::NONE:
-    std::copy(x.begin(), x.end(), out.begin());
-    break;
-  case NormMethod::ZSCORE:
-    cs::zscore(x, out);
-    break;
-  case NormMethod::ROBUST_ZSCORE:
-    cs::robust_zscore(x, out, p[0]);
-    break;
-  case NormMethod::IQR_ZSCORE:
-    cs::iqr_zscore(x, out, p[0], p[1]);
-    break;
-  case NormMethod::RANK:
-    cs::rank(x, out);
-    break;
-  case NormMethod::RANK_ZSCORE:
-    cs::rank_zscore(x, out);
-    break;
-  case NormMethod::CLIP:
-    cs::clip(x, out, p[0]);
-    break;
-  case NormMethod::WINSOR:
-    cs::winsor(x, out, p[0]);
-    break;
-  case NormMethod::LOG:
-    pw_log(x, out, p[0]);
-    break;
-  case NormMethod::POWER:
-    pw_power(x, out, p[0]);
-    break;
-  case NormMethod::ASINH:
-    pw_asinh(x, out, p[0]);
-    break;
-  case NormMethod::TANH:
-    pw_tanh(x, out, p[0]);
-    break;
-  case NormMethod::SINCOS:
-    pw_sin(x, out, p[0]);
-    break;
-  case NormMethod::LOG_ZSCORE:
-    cs::log_zscore(x, out, p[0]);
-    break;
-  case NormMethod::POWER_ZSCORE:
-    cs::power_zscore(x, out, p[0]);
-    break;
-  case NormMethod::ASINH_ZSCORE:
-    cs::asinh_zscore(x, out, p[0]);
-    break;
-  case NormMethod::CLIP_ZSCORE:
-    cs::clip_zscore(x, out, p[0]);
-    break;
-  case NormMethod::WINSOR_ZSCORE:
-    cs::winsor_zscore(x, out, p[0]);
-    break;
-  case NormMethod::CLIP_LOG_ZSCORE:
-    cs::clip_log_zscore(x, out, p[0], 0.0f);
+    ts::clip_log_zscore(x, out, p[0], 0.0f, min_n); // base 固定为 0 (ln)
     break;
   default:
     std::copy(x.begin(), x.end(), out.begin());

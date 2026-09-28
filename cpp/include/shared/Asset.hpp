@@ -7,12 +7,13 @@
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
-// Forward declarations
+// 前向声明
 namespace L2 {
 class BinaryDecoder_L2;
 }
@@ -22,10 +23,10 @@ class ScanThreadPool;
 struct AssetInfo;
 
 // ============================================================================
-// PER-DATE STATUS
+// 单日状态
 // ============================================================================
 
-// 一个 (资产, 日期). 只有 orders 一种产物 —— 快照不再编码 (全项目无人读取,
+// 一个 (资产, 日期). 只有 orders 一种产物 —— 快照不编码 (全项目无人读取,
 // 特征计算只吃 orders 并靠 LimitOrderBook 重建盘口).
 // 路径不存字段 —— 由 (date, code, exchange) 经 Utils::generate_orders_path
 // 现算. 全库五百万条 DateInfo, 每条存一份 35 字节路径就是几百 MB 堆分配.
@@ -42,58 +43,83 @@ struct DateInfo {
 };
 
 // ============================================================================
-// SINGLE ASSET
+// 单资产
 // ============================================================================
 
 struct AssetItem {
-  // IDENTITY (immutable)
-  size_t asset_id = 0;
-  std::string asset_code; // "000001" (6 digits)
-  std::string asset_name; // "平安银行"
-  std::string exchange;   // "SH"/"SZ"
-  L2::ExchangeType exchange_type = L2::ExchangeType::UNKNOWN;
+  // 标识 (不可变)
+  size_t asset_id = 0;                                        // 在 Asset::items 中的下标, 全库唯一
+  std::string asset_code;                                     // "000001" (6 digits)
+  std::string asset_name;                                     // "平安银行"
+  std::string exchange;                                       // "SH"/"SZ"
+  L2::ExchangeType exchange_type = L2::ExchangeType::UNKNOWN; // 由 exchange 派生
 
-  // DATE RANGE
+  // 上市区间
   std::string start_date; // YYYYMMDD
   std::string end_date;   // YYYYMMDD
 
-  // PER-DATE STATUS (sparse storage - only dates with actual data)
-  std::unordered_map<std::string, DateInfo> date_info;
+  // 按日状态: 按全局日期轴 (Asset::date_axis) 下标密集存储.
+  //
+  // 密集向量 = 资产数 × 日期数 × 24B ≈ 400MB, 定址 O(1). 每次扫描整体重建
+  // (轴与全部 date_info 一起), "无数据"就是零值元素 (orders_encoded == 0).
+  // 扫描之后新上市的资产 (AssetLoader 追加) 向量为空, date_at 对越界返回零值.
+  std::vector<DateInfo> date_info;
 
-  // WORKER ASSIGNMENT
-  int assigned_worker_id = -1;
+  static constexpr DateInfo kEmptyDateInfo{};
 
-  // CONSTRUCTORS
+  // 读: 越界 (含 Asset::kNoDate) = 该日无数据
+  const DateInfo &date_at(size_t date_idx) const {
+    return date_idx < date_info.size() ? date_info[date_idx] : kEmptyDateInfo;
+  }
+
+  // 构造
   AssetItem() = default;
   AssetItem(size_t id, std::string code, std::string name, std::string exch, std::string start, std::string end);
 
-  // 这里不再提供"缺失天数"一类的统计: date_info 是"有文件才插入"的稀疏表,
+  // 这里不提供"缺失天数"一类的统计: date_info 只对有文件的日子有非零值,
   // 拿它当全集去做减法恒得 0. 缺口的唯一真相是交易日历 —— 按天看
   // Asset::backtest.missing_dates, 按全市场完整性看 Asset::date_stats.
 };
 
 // ============================================================================
-// ALL ASSETS WITH DATABASE METADATA
+// 全资产 + 库元数据
 // ============================================================================
 
 struct Asset {
   // ========================================
-  // Core Data
+  // 核心数据
   // ========================================
   std::vector<AssetItem> items;
-  std::vector<std::string> all_dates; // All known trading days (from scan)
+  std::vector<std::string> all_dates; // 扫描得到的所有已知交易日
 
   // ========================================
-  // Per-Date Statistics (for Browser, computed once after loading stock_info)
+  // 日期轴: AssetItem::date_info 的下标空间
+  // ========================================
+  // 有 .bin 目录的天, 升序. 每次二进制扫描与全部 date_info 一起整体重建,
+  // 中间不做增量修补 —— 一次重建是 800 次 stat + 读 .stat, 百毫秒量级,
+  // 不值得为它维护脏日/基线那套状态.
+  std::vector<std::string> date_axis;                      // idx -> "YYYYMMDD"
+  std::unordered_map<std::string, uint32_t> date_axis_idx; // date -> idx
+
+  static constexpr size_t kNoDate = SIZE_MAX;
+
+  // 查, 不存在返回 kNoDate (date_at(kNoDate) 自然给零值)
+  size_t date_idx(const std::string &date) const {
+    auto it = date_axis_idx.find(date);
+    return it != date_axis_idx.end() ? it->second : kNoDate;
+  }
+
+  // ========================================
+  // 按日统计 (Browser 用, 加载 stock_info 后算一次)
   // ========================================
   struct DateStats {
-    size_t total_assets = 0;       // Total assets listed on this date (considering delist)
-    size_t assets_with_orders = 0; // Assets with order data
+    size_t total_assets = 0;       // 当日已上市未退市的标的数
+    size_t assets_with_orders = 0; // 其中有逐笔数据的标的数
   };
-  std::unordered_map<std::string, DateStats> date_stats; // date -> stats (computed once)
+  std::unordered_map<std::string, DateStats> date_stats; // date -> 统计 (算一次后缓存)
 
   // ========================================
-  // Per-Date Gaps (Encode 页的 By Date 分析表)
+  // 按日缺口 (Encode 页的 By Date 分析表)
   // ========================================
   // 与 asset_stats 同一次遍历产出, 只是把同一批缺口按日期而不是按资产归堆:
   // 一天缺一大片通常是那天的源出了事 (归档没下到 / 逐笔流缺片), 按资产看
@@ -105,13 +131,12 @@ struct Asset {
   };
   std::map<std::string, DateGap> date_gaps; // date -> 缺口; 只含回测区间内的天
 
-  // 每天的编码账目, 由扫描从 orders/YYYY/MM/DD/.day_complete 读入 (见
-  // shared/EncodeDayRecord.hpp). 缺口的"原因"只有编码器知道, 而 date_gaps
-  // 只知道"缺了几个" —— 两者在 By Date 表里按日期对齐.
+  // 每天的编码账目, 由扫描从 orders/YYYY/MM/DD/.stat 读入 (见shared/EncodeDayRecord.hpp).
+  // 缺口的"原因"只有编码器知道, 而 date_gaps只知道"缺了几个" —— 两者在 By Date 表里按日期对齐.
   std::unordered_map<std::string, EncodeDayRecord> day_records;
 
   // ========================================
-  // Per-Asset Statistics (Encode 缺失表 / Table 的 Days·Orders·Orders%)
+  // 按资产统计 (Encode 缺失表 / Table 的 Days·Orders·Orders%)
   // ========================================
   // 全库编完之后 date_info 是满的 (资产数 × 交易日数, 五百万量级), 在 GUI
   // 里逐帧重算这些计数会把帧时间拖到几百毫秒. 与 date_stats 同样的惰性缓存:
@@ -145,99 +170,84 @@ struct Asset {
   std::vector<AssetStats> asset_stats; // 按 asset_id 索引; 空 = 待重算
   uint64_t asset_stats_generation = 0; // 每次重算 +1, 驱动 GUI 表格视图失效
 
-  // 扫描进度 (GUI 轮询). 粒度是"天" —— 一天一个线程池任务, 4500 个文件.
+  // 扫描进度 (GUI 轮询), 各阶段轮流用. 单位随阶段变: binary 扫描是天
+  // (一天一个线程池任务), archive 扫描是月, coverage 是交易日.
+  // 阶段开头自己置总量; 置 0 表示"这一段不值得报进度", 界面显示裸标签.
   std::atomic<size_t> scan_days_done{0};
   std::atomic<size_t> scan_days_total{0};
 
   // ========================================
-  // Binary Database Metadata
+  // 二进制库元数据
   // ========================================
   struct {
-    bool scanned = false;
-    bool exists = false;
-    std::string path;
+    bool scanned = false; // 是否已完成扫描
+    bool exists = false;  // 二进制库目录是否存在
+    std::string path;     // 二进制库根目录
 
-    // Date coverage
-    std::string min_date;        // YYYYMMDD
-    std::string max_date;        // YYYYMMDD
-    std::set<std::string> dates; // All fully encoded dates
+    // 日期覆盖
+    std::string min_date;        // YYYYMMDD, 已编码日期的最早
+    std::string max_date;        // YYYYMMDD, 已编码日期的最晚
+    std::set<std::string> dates; // 所有已完整编码的日期
 
-    // 增量扫描: 上次扫完时每个日目录的 mtime.
-    //
-    // 全量一趟是 451 万次 open+pread+close, 约 3 秒 (readdir 本身只要 0.03
-    // 秒, 成本全在读头), 而启动 / Overview 刷新 / 编码完成都会触发扫描.
-    // 目录内容没动过的天直接沿用上次结果.
-    //
-    // 新增/删除/重命名覆盖都会改目录 mtime (实测三种都变, 覆盖同名也变 ——
-    // rename 按 POSIX 要更新目标目录的 mtime, 何况编码的 .tmp 就落在同目录,
-    // 那个条目的增删本身已经改了 mtime), 所以手动删 .bin 也能被发现.
-    std::unordered_map<std::string, int64_t> day_mtimes;
+    // 统计 (由 coro_compute_coverage_statistics 的逐资产遍历算出)
+    size_t encoded_assets = 0; // 至少有一天有编码数据的资产数
 
-    // 编码动过的天 —— 无条件重扫. mtime 那层已经够用, 这里是把"谁改了库"
-    // 变成编码路径的显式契约, 不让正确性依赖文件系统 mtime 的细节语义.
-    std::set<std::string> dirty_dates;
+    // 全库统计
+    size_t total_orders = 0;    // 全库逐笔条数
+    float orders_size_gb = 0.0; // 全库 .bin 体积
 
-    // Statistics (computed from items)
-    size_t encoded_assets = 0; // Assets with any encoded data
-
-    // Whole database statistics
-    size_t total_orders = 0;
-    float orders_size_gb = 0.0;
-
-    // Backtest range statistics (only within backtest period)
-    size_t backtest_orders = 0;
-    float backtest_orders_size_gb = 0.0;
-    size_t backtest_order_days = 0;
+    // 回测区间统计 (仅回测期内)
+    size_t backtest_orders = 0;          // 回测区间内逐笔条数
+    float backtest_orders_size_gb = 0.0; // 回测区间内 .bin 体积
+    size_t backtest_order_days = 0;      // 回测区间内有逐笔的 (资产, 日期) 对数
   } binary;
 
   // ========================================
-  // Archive Database Metadata
+  // 归档库元数据
   // ========================================
   struct {
-    bool scanned = false;
-    bool exists = false;
-    std::string path;
+    bool scanned = false; // 是否已完成扫描
+    bool exists = false;  // 归档目录是否存在
+    std::string path;     // 归档根目录
 
-    // Date coverage
-    std::string min_date;        // YYYYMMDD
-    std::string max_date;        // YYYYMMDD
-    std::set<std::string> dates; // All available archive dates
+    // 日期覆盖
+    std::string min_date;        // YYYYMMDD, 归档日期的最早
+    std::string max_date;        // YYYYMMDD, 归档日期的最晚
+    std::set<std::string> dates; // 所有可用归档日期
 
-    // Statistics (computed from file scan)
-    size_t total_files = 0;
-    float total_size_gb = 0.0;
+    // 统计 (由文件扫描算出)
+    size_t total_files = 0;    // 归档文件总数
+    float total_size_gb = 0.0; // 归档总体积
   } archive;
 
   // ========================================
-  // Backtest Coverage (computed on demand)
+  // 回测覆盖 (按需计算)
   // ========================================
   struct {
-    std::string start; // From config
-    std::string end;   // From config
+    std::string start; // 回测起始日 (来自配置)
+    std::string end;   // 回测结束日 (来自配置)
 
-    // Ground truth (from archive if exists, else from binary)
+    // 基准: 回测区间内应有的交易日 (归档存在时取归档, 否则取二进制库)
     std::set<std::string> required_dates;
 
-    // Binary coverage
-    std::set<std::string> covered_dates;
-    std::set<std::string> missing_dates;
+    // 二进制库覆盖情况
+    std::set<std::string> covered_dates; // 已编码
+    std::set<std::string> missing_dates; // 缺失
 
-    // Archive availability for missing dates
-    std::set<std::string> can_encode;
-    std::set<std::string> need_download;
+    // 缺失日对应的归档可用性
+    std::set<std::string> can_encode;    // 归档有, 可直接编码
+    std::set<std::string> need_download; // 归档也没有, 需下载
   } backtest;
 
   // ========================================
-  // Methods
+  // 方法
   // ========================================
-  // Scan operations (asynchronous coroutine-based)
-  //
-  // 一趟扫完就把三个页面要的数据全部备齐 (覆盖判定 / 每资产条数体积 /
-  // 完整性), 之后 Encode、Table、Browser 直接读缓存, 不再各自重算.
+  // 扫描 (协程异步): 一趟扫完就把三个页面要的数据全部备齐 (覆盖判定 /
+  // 每资产条数体积 / 完整性), 之后 Encode、Table、Browser 直接读缓存,
+  // 不各自重算.
   boost::asio::awaitable<void> coro_scan_binary_database(
       boost::asio::io_context &io,
       const std::string &orders_dir,
-      const std::string &binary_extension,
       std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
 
   boost::asio::awaitable<void> coro_scan_archive_database(
@@ -246,71 +256,72 @@ struct Asset {
       const std::string &archive_extension,
       std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
 
-  // Coverage analysis (call after scan / config changes)
-  // Also computes backtest range statistics using cached data
-  // required_dates 的 ground truth = 基本面交易日历 (assetinfo.stock_days)
-  //
-  // 协程而不是普通函数: 末段要遍历全库 date_info (资产数 × 交易日, 五百万条),
-  // 单线程不间断跑会卡住一帧 —— 按资产分批, 每批让步 (见 Coro::Yield).
-  boost::asio::awaitable<void> coro_compute_backtest_coverage(
-      boost::asio::io_context &io,
-      const std::string &start, const std::string &end,
-      const AssetInfo &assetinfo);
+  // 覆盖分析 (扫描完成或配置变更后调用): 回测区间内哪些交易日有/缺/可编/
+  // 需下载. required_dates 的基准 = 基本面交易日历 (assetinfo.stock_days).
+  // 纯集合运算, 几百个日期, 同步跑完. 区间内的条数/体积 (要遍历 date_info)
+  // 归 coro_compute_coverage_statistics 那趟一起算.
+  void compute_backtest_coverage(const std::string &start, const std::string &end,
+                                 const AssetInfo &assetinfo);
 
-  // Sync AssetItem fields from AssetInfo (call after AssetInfo updates)
+  // 用 AssetInfo 同步 AssetItem 字段 (AssetInfo 更新后调用)
   template <typename StockInfoMap>
   void sync_from_asset_info(const StockInfoMap &stock_info) {
     for (auto &asset : items) {
-      // Build stock key: "exchange.code" (lowercase exchange)
+      // 拼 stock key: "exchange.code" (exchange 小写)
       std::string exchange_lower = asset.exchange;
       std::transform(exchange_lower.begin(), exchange_lower.end(), exchange_lower.begin(), ::tolower);
       std::string stock_key = exchange_lower + "." + asset.asset_code;
 
-      // Find stock info
+      // 查 stock info
       auto info_it = stock_info.find(stock_key);
       if (info_it != stock_info.end()) {
         const auto &info = info_it->second;
 
-        // Update name
+        // 更新 name
         asset.asset_name = info.name;
 
-        // Update start_date (ipoDate: YYYY-MM-DD -> YYYYMMDD)
+        // 更新 start_date (ipoDate: YYYY-MM-DD -> YYYYMMDD)
         if (!info.ipoDate.empty()) {
           std::string ipo_date = info.ipoDate;
           ipo_date.erase(std::remove(ipo_date.begin(), ipo_date.end(), '-'), ipo_date.end());
           asset.start_date = ipo_date;
         }
 
-        // Update end_date (outDate: YYYY-MM-DD -> YYYYMMDD)
+        // 更新 end_date (outDate: YYYY-MM-DD -> YYYYMMDD)
         if (!info.outDate.empty()) {
           std::string out_date = info.outDate;
           out_date.erase(std::remove(out_date.begin(), out_date.end(), '-'), out_date.end());
           asset.end_date = out_date;
         } else {
-          asset.end_date = "20991231"; // Not delisted
+          asset.end_date = "20991231"; // 未退市
         }
       }
     }
   }
 
-  // Compute per-date browser statistics (Browser 完整性 / Table 的 Orders% /
-  // Encode 的缺失表, 同一份统计一次算完)
+  // 按日统计 (Browser 完整性 / Table 的 Orders% / Encode 的缺失表,
+  // 同一份统计一次算完)
   //
   // 分母 = 当日"本该有逐笔"的标的: 已上市未退市, 且排除
   //   - 北交所 (L2 archive 从不覆盖 .BJ)
   //   - 当日全天停牌 (suspended, 无逐笔可编码)
   // 这两项不剔掉的话全市场完整性会被压到 ~94%, 掩盖真实缺口.
   //
-  // 协程而不是普通函数: 交易日 × 资产的双重遍历 (885 × 5800 量级), 按交易日
-  // 分批让步 (见 Coro::Yield). 结果先算在局部, 算完一次性换进来 —— 中途打开
-  // 页面看到的是"上一版或没有", 不会是半成品.
+  // 全库 date_info 只在这里遍历一趟 (按资产段并行): 每资产 total_days /
+  // total_orders, 全库与回测区间的条数/体积, encoded_assets.
+  //
+  // 交易日 × 资产的双重遍历 (885 × 5800 量级) 切成连续的交易日段扔进线程池,
+  // 每段各自累加, 结束后按段的先后顺序合并 (缺失日期样本要保持时间序);
+  // GUI 线程只轮询等待. 结果先算在局部, 算完一次性换进来 —— 中途打开页面
+  // 看到的是"上一版或没有", 不会是半成品.
   boost::asio::awaitable<void> coro_compute_coverage_statistics(
       boost::asio::io_context &io,
-      const AssetInfo &assetinfo);
+      const AssetInfo &assetinfo,
+      std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
 };
 
 // ============================================================================
-// UTILITY FUNCTIONS
+// 工具函数
 // ============================================================================
 
 namespace Utils {

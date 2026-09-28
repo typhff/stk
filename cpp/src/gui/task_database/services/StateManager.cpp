@@ -1,6 +1,6 @@
 // State Manager Implementation
 #include "gui/task_database/services/StateManager.hpp"
-// #include "shared/SharedData.hpp" // NOLINT: Required for AssetLoader::load(data_)
+#include "shared/SharedData.hpp"
 
 #include <boost/asio/steady_timer.hpp>
 #include <boost/asio/this_coro.hpp>
@@ -14,6 +14,18 @@ namespace GUI::Database {
 // ============================================================================
 
 awaitable<void> StateManager::initialize() {
+  co_await sync_and_scan(ScanMode::RecomputeCoverage);
+}
+
+awaitable<void> StateManager::sync_and_scan(ScanMode mode) {
+  const bool cache_matches_config =
+      data_.asset.binary.scanned &&
+      data_.asset.archive.scanned &&
+      data_.asset.binary.path == data_.config.orders_dir &&
+      data_.asset.archive.path == data_.config.archive_dir;
+  if (mode == ScanMode::RecomputeCoverage && !cache_matches_config)
+    mode = ScanMode::RescanStorage;
+
   // Yield immediately to let GUI render before the (possibly networked) sync
   co_await boost::asio::steady_timer(co_await boost::asio::this_coro::executor, std::chrono::milliseconds(1)).async_wait(boost::asio::use_awaitable);
 
@@ -26,13 +38,9 @@ awaitable<void> StateManager::initialize() {
     AssetLoader::load(data_);
 
   // Step 3: 日历就绪后才扫 L2 (覆盖判定以日历为准).
-  // 基本面 Error (本地 parquet 缺失且同步失败) 时不扫 — Encode 保持锁定,
-  // 用户在 Overview 点 Update 成功后由 TriggerRefreshFlow 补扫.
+  // 基本面 Error (本地 parquet 缺失且同步失败) 时不扫 — Encode 保持锁定.
   if (fundamental_svc_->is_ready())
-    scan_svc_->trigger_scan();
-
-  // Browser statistics computed lazily on first Browser tab access
-  // (after database scan completes and fundamental data is ready)
+    scan_svc_->trigger_scan(mode);
 
   refresh_state();
 }
@@ -61,8 +69,7 @@ void StateManager::refresh_state() {
 
   // Table/Browser: 基本面 Ready 且 L2 覆盖检查至少跑过一遍 (Encode 页扫描
   // 完成) —— 不要求覆盖 100% Pass, Table 看的是基本面, Browser 本身就是
-  // 来看覆盖缺口的. 100% Pass 只卡 Features→Compute (见 TaskFeatures.cpp
-  // 的 database.ready()). 扫描前 Asset::items 等数据还没建好, 依然要灰着.
+  // 来看覆盖缺口的. 扫描前 Asset::items 等数据还没建好, 依然要灰着.
   bool scanned = check_result.status != DatabaseStatus::Unchecked;
   state_.tabs.can_access_table = ready && scanned;
   state_.tabs.can_access_browser = ready && scanned;

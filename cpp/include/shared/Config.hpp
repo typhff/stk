@@ -3,12 +3,19 @@
 #include <filesystem>
 #include <functional>
 #include <string>
+#include <vector>
 
 struct Config {
 
   // Backtest/Analysis Period
   std::string start_date = "2025-01-01";
   std::string end_date = "2025-02-01";
+
+  // 特征计算 universe: "all" = 全 A 轴; 其他 = <config_dir>/universe/<name>.json
+  // (["600000.SH", ...]). 特征管线的 A 轴 = universe 子轴 (见 AssetAxis.hpp 的
+  // UniverseAxis): 张量/落盘/读端全部只含名单内资产, 特征库按 universe 分目录
+  // (FeatureUniverseDir); encode 不受影响 (始终全市场).
+  std::string universe = "all";
 
   // Paths
   std::string archive_dir = "/mnt/dev/sde/A_stock/L2";
@@ -23,12 +30,17 @@ struct Config {
   std::string csv_market_trade = "逐笔成交.csv";
   std::string csv_market_order = "逐笔委托.csv";
 
+  // 基本面联网同步开关: false 时启动只本地构建 AssetInfo (零网络, 不碰 BigQuant/Tushare).
+  //   配额耗尽 / 离线时关掉即可绕过 bigquant::update 的 assert; 本地 parquet 仍照常消费.
+  bool network_sync = true;
+
   // Config file path
   std::string filepath = "../../../../config/config.json";
 
   // String buffers for GUI (max 512 chars for path)
   char start_date_buf[64] = "";
   char end_date_buf[64] = "";
+  char universe_buf[128] = "";
   char archive_dir_buf[512] = "";
   char orders_dir_buf[512] = "";
   char feature_dir_buf[512] = "";
@@ -61,6 +73,14 @@ struct Config {
 
   // Auto-sync: check file changes and debounced save
   void AutoSync();
+
+  // universe 名单: 读 <config_dir>/universe/<universe>.json → ["600000.SH", ...].
+  // universe == "all" 时不得调用 (无名单文件). 文件缺失/非非空字符串数组 → assert.
+  std::vector<std::string> UniverseCodes() const;
+
+  // 特征库目录按 universe 分片: <feature_dir>/<universe>. 不同 universe 的库
+  // 并存, 切 universe 不清别人的库; 写读两端唯一的路径入口.
+  std::string FeatureUniverseDir() const { return feature_dir + "/" + universe; }
 
 private:
   // Load config from JSON file

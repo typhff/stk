@@ -4,6 +4,7 @@
 #include "gui/task_database/ui/TabTable.hpp"
 #include "gui/task_database/models/SharedTypes.hpp"
 #include "gui/task_database/ui/CrossSectionAnalysis.hpp"
+#include "gui/util/AssetFilter.hpp" // 筛选控件 (与 ORDERFLOW 共用)
 #include "imgui.h"
 #include "implot.h"
 #include <algorithm>
@@ -92,6 +93,12 @@ float CalculateMarketCap(const StockInfo &info) {
   if (info.mcap.empty())
     return 0.0;
   return std::stod(info.mcap);
+}
+
+double AverageOrdersPerDay(const Asset::AssetStats &stats) {
+  return stats.total_days > 0
+             ? static_cast<double>(stats.total_orders) / static_cast<double>(stats.total_days)
+             : 0.0;
 }
 
 // ============================================================================
@@ -451,8 +458,8 @@ void RebuildView(TableView &view, const Asset &asset,
         return (na ? CalculateMarketCap(*na) : 0) < (nb ? CalculateMarketCap(*nb) : 0);
       case 16: // Days
         return sa.total_days < sb.total_days;
-      case 17: // Orders
-        return sa.total_orders < sb.total_orders;
+      case 17: // Avg Orders/Day
+        return AverageOrdersPerDay(sa) < AverageOrdersPerDay(sb);
       case 18: { // Orders% — 无分母的 (北交所/未上市) 恒排在最后
         const float pa = sa.expected_days > 0 ? sa.orders_coverage_percent() : -1.0f;
         const float pb = sb.expected_days > 0 ? sb.orders_coverage_percent() : -1.0f;
@@ -491,54 +498,6 @@ void SyncView(TableState &state, const Asset &asset, const StockInfoMap &stock_i
 }
 
 // ============================================================================
-// Helper: 通用多选下拉框
-// ============================================================================
-// items: (取值, 显示名) 列表; selected 为空集合表示"全选/不过滤" (与
-// ShouldShowAsset 的判据一致, 而不是"什么都不选").
-// 预览文本: 全不选 = "All"; 少量选中 = 逐项列出; 选多了折成 "N selected".
-template <typename T>
-void RenderMultiSelectCombo(
-    const char *label,
-    float width,
-    const std::vector<std::pair<T, std::string>> &items,
-    std::set<T> &selected) {
-
-  std::string preview;
-  if (selected.empty()) {
-    preview = "All";
-  } else {
-    for (const auto &[value, text] : items) {
-      if (selected.count(value)) {
-        if (!preview.empty())
-          preview += ", ";
-        preview += text;
-      }
-    }
-    if (preview.size() > 24) {
-      preview = std::to_string(selected.size()) + " selected";
-    }
-  }
-
-  ImGui::SetNextItemWidth(width);
-  if (ImGui::BeginCombo(label, preview.c_str())) {
-    for (const auto &[value, text] : items) {
-      bool is_selected = selected.count(value) != 0;
-      if (ImGui::Checkbox(text.c_str(), &is_selected)) {
-        if (is_selected)
-          selected.insert(value);
-        else
-          selected.erase(value);
-      }
-    }
-    ImGui::Separator();
-    if (ImGui::SmallButton("All")) {
-      selected.clear();
-    }
-    ImGui::EndCombo();
-  }
-}
-
-// ============================================================================
 // Helper: Render filter bar
 // ============================================================================
 
@@ -557,30 +516,15 @@ void RenderFilterBar(
     state.search_query = search_buf;
   }
 
-  // ST filter: 正常/ST/*ST 多选下拉 (GetStLevel 口径)
-  static const std::vector<std::pair<int, std::string>> st_items = {
-      {0, "正常"}, {1, "ST"}, {2, "*ST"}};
+  // ST/Listed/Board: 与 FEATURES/ORDERFLOW 共用控件 (gui/util/AssetFilter.hpp).
+  // ST 只有 0..2 (GetStLevel 口径, 无退市整理期档); Listed 看 outDate 是否为空
   ImGui::SameLine();
-  RenderMultiSelectCombo("ST##StFilter", 90.0f, st_items, state.st_filter);
-
-  // Listed filter: 在市/退市 多选下拉 (outDate 是否为空)
-  static const std::vector<std::pair<int, std::string>> listed_items = {
-      {0, "在市"}, {1, "退市"}};
-  ImGui::SameLine();
-  RenderMultiSelectCombo("Listed##ListedFilter", 100.0f, listed_items, state.listed_filter);
-
-  // Board filter: 多选下拉 (不含 All 哨兵, 空集合即等价于全选)
-  static const std::vector<std::pair<BoardType, std::string>> board_items = {
-      {BoardType::Unknown, "Unknown"},
-      {BoardType::SH_Main, "沪主板"},
-      {BoardType::SZ_Main, "深主板"},
-      {BoardType::STAR, "科创板"},
-      {BoardType::ChiNext, "创业板"},
-      {BoardType::BSE, "北交所"}};
-  ImGui::SameLine();
-  RenderMultiSelectCombo("Board##BoardFilter", 120.0f, board_items, state.board_filter);
+  GUI::Filter::CommonFilters<BoardType>("Table", false, state.st_filter,
+                                        state.listed_filter, state.board_filter);
 
   // Industry filter - collect all unique industries (多选下拉)
+  // 行业维自绘: 这里的键是字符串行业码 ind_code, 与 ORDERFLOW 的数字 SW2021 ID
+  // 不同源, 且选项要从当前 stock_info 动态扫出来
   // 基本面可能在本页首次渲染之后才载入完, 所以缓存要跟着 stock_info 规模失效,
   // 否则行业下拉框会永久停在空列表
   static std::vector<std::pair<std::string, std::string>> industries; // code, name
@@ -602,7 +546,7 @@ void RenderFilterBar(
   }
 
   ImGui::SameLine();
-  RenderMultiSelectCombo("Industry##IndFilter", 150.0f, industries, state.industry_filter);
+  GUI::Filter::MultiSelectCombo("Industry##IndFilter", 150.0f, industries, state.industry_filter);
 
   // Count & panel toggle
   ImGui::SameLine();
@@ -646,7 +590,7 @@ void RenderDataTable(
   ImGuiTableFlags flags = ImGuiTableFlags_Borders | ImGuiTableFlags_RowBg |
                           ImGuiTableFlags_Sortable | ImGuiTableFlags_ScrollX | ImGuiTableFlags_ScrollY |
                           ImGuiTableFlags_Resizable | ImGuiTableFlags_Reorderable |
-                          ImGuiTableFlags_SizingFixedFit;
+                          ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_NoSavedSettings;
 
   if (!ImGui::BeginTable("AssetsTable", 19, flags)) {
     return;
@@ -670,7 +614,7 @@ void RenderDataTable(
   ImGui::TableSetupColumn("DY5");
   ImGui::TableSetupColumn("Cap");
   ImGui::TableSetupColumn("Days");
-  ImGui::TableSetupColumn("Orders");
+  ImGui::TableSetupColumn("Orders/Day");
   ImGui::TableSetupColumn("Orders%");
 
   ImGui::TableSetupScrollFreeze(0, 1);
@@ -679,7 +623,7 @@ void RenderDataTable(
   ImGui::TableNextRow(ImGuiTableRowFlags_Headers);
   const char *header_labels[] = {"Code", "Name", "Exch", "Board", "ST", "DL", "Listed", "Ind",
                                  "PE", "PB", "PS", "PCF", "DY1", "DY3", "DY5", "Cap", "Days",
-                                 "Orders", "Orders%"};
+                                 "Orders/Day", "Orders%"};
   const char *header_tooltips[] = {
       "证券代码 (Code)\n股票的唯一标识符\n格式:6位数字(如600000、000001、688001)",
 
@@ -713,9 +657,9 @@ void RenderDataTable(
 
       "总市值 (Market Cap)\n= 收盘价 x 总股本 / 1亿\n= close x total_shares (不复权真价)\n\n说明:\n- 单位: 亿元\n- 与 PE/PB/PS/PCF/DY 的分子同源\n- 数据来自 cn_stock_real_bar1d.close + cn_stock_shares.total_shares",
 
-      "交易日数 (Trading Days)\n该股票在数据库中有数据的总交易日数\n= date_info.size()\n可用于判断数据完整性",
+      "交易日数 (Trading Days)\n该股票在数据库中有数据的总交易日数\n= date_info 中已编码的天数\n可用于判断数据完整性",
 
-      "逐笔总数 (Total Orders)\n所有交易日的逐笔记录总数量 (委托+成交合并后)\n= Σ order_count (累加所有日期)\n\n说明:\n- 单位:条记录\n- 显示格式:>1M用M(百万), >1K用K(千)\n- 条数由文件头 raw_size 推出, 扫描时一并读到",
+      "日均逐笔数 (Average Orders per Trading Day)\n所有已有逐笔数据交易日的平均记录数量 (委托+成交合并后)\n= Σ order_count / 有逐笔数据的交易日数\n\n说明:\n- 单位:条记录/日\n- 显示格式:>1M用M(百万), >1K用K(千)\n- 条数由文件头 raw_size 推出, 扫描时一并读到",
 
       "逐笔完整性 (Orders Coverage)\n回测区间内已编码的交易日占比\n= (应有天数 - 缺失天数) / 应有天数\n\n分母是该标的\"本该有逐笔\"的交易日:\n已上市未退市, 且排除当日全天停牌\n(北交所不在 L2 覆盖范围, 整体留空)\n\n与 Browser 页的完整性、Encode 页的缺失表同源\nhover 单元格可看缺失天数"};
 
@@ -1042,18 +986,20 @@ void RenderDataTable(
     ImGui::Text("%zu", total_days);
     handle_column_click(16);
 
-    // Col 17: Total Orders
+    // Col 17: Average Orders per Trading Day
     ImGui::TableSetColumnIndex(17);
     if (hovered_col == 17) {
       ImGui::TableSetBgColor(ImGuiTableBgTarget_CellBg, ImGui::GetColorU32(ImVec4(0.3f, 0.3f, 0.4f, 0.3f)));
     }
-    size_t total_orders = stats.total_orders;
-    if (total_orders > 1000000) {
-      ImGui::Text("%.2fM", total_orders / 1000000.0);
-    } else if (total_orders > 1000) {
-      ImGui::Text("%.1fK", total_orders / 1000.0);
+    const double avg_orders = AverageOrdersPerDay(stats);
+    if (stats.total_days == 0) {
+      ImGui::TextColored(COLOR_GRAY, "-");
+    } else if (avg_orders > 1000000.0) {
+      ImGui::Text("%.2fM", avg_orders / 1000000.0);
+    } else if (avg_orders > 1000.0) {
+      ImGui::Text("%.1fK", avg_orders / 1000.0);
     } else {
-      ImGui::Text("%zu", total_orders);
+      ImGui::Text("%.0f", avg_orders);
     }
     handle_column_click(17);
 
@@ -1113,7 +1059,7 @@ static ColumnDataType GetColumnDataType(int col_idx) {
     return ColumnDataType::Categorical;
   }
   // Numeric: Listed Days(6), PE(8), PB(9), PS(10), PCF(11), DY1/3/5(12,13,14),
-  //          Market Cap(15), Trading Days(16), Total Orders(17), Orders%(18)
+  //          Market Cap(15), Trading Days(16), Avg Orders/Day(17), Orders%(18)
   if (col_idx >= 6 && col_idx <= 18) {
     return ColumnDataType::Numeric;
   }
@@ -1140,7 +1086,7 @@ void RenderCrossSectionPanel(
       "Code", "Name", "Exchange", "Board", "ST", "DL", "Listed Days (在市总天数)", "Industry",
       "PE(TTM)", "PB(MRQ)", "PS(TTM)", "PCF", "DY 近1年 (年化 %)", "DY 近3年 (年化 %)",
       "DY 近5年 (年化 %)", "Market Cap (亿元)", "Trading Days",
-      "Total Orders", "Orders % (回测区间完整性)"};
+      "Avg Orders / Day", "Orders % (回测区间完整性)"};
 
   int col_idx = table_state.selected_column_idx;
   if (col_idx >= 19) {
@@ -1254,9 +1200,9 @@ static void RenderNumericAnalysis(
       value = stats.total_days;
       is_valid = true;
       break;
-    case 17: // Total Orders
-      value = stats.total_orders;
-      is_valid = true;
+    case 17: // Avg Orders/Day
+      value = AverageOrdersPerDay(stats);
+      is_valid = stats.total_days > 0;
       break;
     case 18: // Orders% — 没有分母的标的不参与横截面
       value = stats.orders_coverage_percent();
@@ -1282,7 +1228,9 @@ static void RenderNumericAnalysis(
   ImGui::TextColored(ImVec4(0.4f, 0.7f, 1.0f, 1.0f), "Board Statistics");
   auto board_stats = GroupNumericByBoard(codes, values);
 
-  if (ImGui::BeginTable("BoardStatsTable", 5, ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit)) {
+  if (ImGui::BeginTable("BoardStatsTable", 5,
+                        ImGuiTableFlags_Borders | ImGuiTableFlags_SizingFixedFit |
+                            ImGuiTableFlags_Resizable | ImGuiTableFlags_NoSavedSettings)) {
     ImGui::TableSetupColumn("Board");
     ImGui::TableSetupColumn("Mean");
     ImGui::TableSetupColumn("Median");

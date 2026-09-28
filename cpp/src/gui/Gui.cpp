@@ -1,67 +1,92 @@
 #include "gui/Gui.hpp"
 #include "gui/Tasks.hpp"
 #include "gui/task_icon_bar/TaskIconBar.hpp"
-#include "gui/task_terminal/TaskTerminal.hpp"
-#include "gui/util/Color.hpp"
 #include "imgui.h"
 #include "shared/SharedData.hpp"
-
-#include <algorithm>
+#include <cassert>
 
 namespace GUI {
 
+// 行状态标签: 行名后画 [text], 颜色查全局色表 (idx == -1 任务行, >= 0 子行)
+static void DrawRowStatus(const SharedData &data, const TaskHandle &t, int idx) {
+  if (!t.Status)
+    return;
+  TaskStatus s = t.Status(data, idx);
+  if (s.kind == TaskStatus::Kind::None || s.text.empty())
+    return;
+  ImGui::SameLine();
+  ImGui::TextColored(StatusColor(s.kind), "[%s]", s.text.c_str());
+}
+
 // Shared business logic: Draw GUI layout (called by both OpenGL and Vulkan pipelines)
-void DrawGUILayout(SharedData &data, std::vector<TaskHandle> &tasks, int &selected_task) {
+void DrawGUILayout(SharedData &data, TaskTree &tree) {
+
+  // 帧首: 全部任务 Update (无论选中) —— 状态标签/使能同帧就绪,
+  // 左栏不再依赖 "打开过页面" 的上一帧缓存
+  for (auto &t : tree.tasks)
+    if (t.Update)
+      t.Update(data);
 
   // Get window size
   int display_w = (int)ImGui::GetIO().DisplaySize.x;
   int display_h = (int)ImGui::GetIO().DisplaySize.y;
 
-  // Left panel: Tasks list (compressed width)
+  // Left panel: 多层选择栏 (任务树, 叶子=可选项; 纯渲染, 不认识任何具体任务)
   ImGui::SetNextWindowPos(ImVec2(0, 0));
   ImGui::SetNextWindowSize(ImVec2(200, display_h));
   ImGui::Begin("Tasks", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
 
-  // Task list (leave minimal space for compact icon bar)
+  // Task tree (leave minimal space for compact icon bar)
   ImGui::BeginChild("TaskList", ImVec2(0, -ImGui::GetTextLineHeightWithSpacing() * 1.2f), false);
 
-  for (int i = 0; i < (int)tasks.size(); i++) {
-    bool is_selected = (selected_task == i);
+  for (int i = 0; i < (int)tree.tasks.size(); i++) {
+    TaskHandle &t = tree.tasks[i];
 
-    // Draw task name
-    char name_label[256];
-    snprintf(name_label, sizeof(name_label), "> %s", tasks[i].name.c_str());
-
-    if (ImGui::Selectable(name_label, is_selected, 0, ImVec2(0, 0))) {
-      if (selected_task != i) {
-        tasks[selected_task].OnCollapse();
-        selected_task = i;
-        tasks[selected_task].OnExpand();
+    if (t.tabs.empty()) {
+      // 无子项: 直接作为叶子
+      bool enabled = t.Enabled ? t.Enabled(data, -1) : true;
+      bool is_selected = (tree.selected == i);
+      char name_label[256];
+      snprintf(name_label, sizeof(name_label), "> %s###Task_%d", t.name.c_str(), i);
+      if (!enabled)
+        ImGui::BeginDisabled();
+      if (ImGui::Selectable(name_label, is_selected)) {
+        tree.Select(i, -1);
       }
-    }
-
-    // Draw status from unified taskstate
-    const char *status = nullptr;
-    ImVec4 color;
-    switch (i) {
-    case 0: // Settings
-      status = data.taskstate.settings.status_text();
-      color = data.taskstate.settings.status_color();
-      break;
-    case 1: // SystemInfo - no status
-      break;
-    case 2: // Database
-      status = data.taskstate.database.status_text();
-      color = data.taskstate.database.status_color();
-      break;
-    case 3: // Features
-      status = data.taskstate.features.status_text();
-      color = data.taskstate.features.status_color();
-      break;
-    }
-    if (status && status[0] != '\0') {
-      ImGui::SameLine();
-      ImGui::TextColored(color, "[%s]", status);
+      if (!enabled)
+        ImGui::EndDisabled();
+      DrawRowStatus(data, t, -1);
+    } else {
+      // 有子项: 父节点可展开 (本身不可选), 子项为叶子
+      char header_label[256];
+      snprintf(header_label, sizeof(header_label), "%s###TaskHeader_%d", t.name.c_str(), i);
+      // 父节点选中态: 任一子项被选中时高亮父节点
+      ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_DefaultOpen |
+                                 ImGuiTreeNodeFlags_FramePadding;
+      if (tree.selected == i)
+        flags |= ImGuiTreeNodeFlags_Selected;
+      bool opened = ImGui::TreeNodeEx(header_label, flags);
+      DrawRowStatus(data, t, -1);
+      if (opened) {
+        for (int j = 0; j < (int)t.tabs.size(); j++) {
+          bool enabled = t.Enabled ? t.Enabled(data, j) : true;
+          bool is_selected = (tree.selected == i && t.selected_tab == j);
+          char child_label[256];
+          snprintf(child_label, sizeof(child_label), "  > %s###%d_%d", t.tabs[j].c_str(), i, j);
+          if (!enabled)
+            ImGui::BeginDisabled();
+          if (ImGui::Selectable(child_label, is_selected)) {
+            tree.Select(i, j);
+          }
+          if (!enabled) {
+            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+              ImGui::SetTooltip("Tab not ready");
+            ImGui::EndDisabled();
+          }
+          DrawRowStatus(data, t, j);
+        }
+        ImGui::TreePop();
+      }
     }
   }
 
@@ -73,93 +98,23 @@ void DrawGUILayout(SharedData &data, std::vector<TaskHandle> &tasks, int &select
 
   ImGui::End();
 
-  // Calculate heights
-  float terminal_height = data.terminal.visible ? (display_h * data.terminal.height_ratio) : 0.0f;
-  float panel_height = display_h - terminal_height;
-
-  // Right top panel: Selected task content
+  // Right panel: Selected leaf content (full height)
   ImGui::SetNextWindowPos(ImVec2(200, 0));
-  ImGui::SetNextWindowSize(ImVec2(display_w - 200, panel_height));
+  ImGui::SetNextWindowSize(ImVec2(display_w - 200, display_h));
   char panel_title[64];
   snprintf(panel_title, sizeof(panel_title), "Panel (%dx%d)###Panel", display_w, display_h);
   ImGui::Begin(panel_title, nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
 
-  if (selected_task >= 0 && selected_task < (int)tasks.size()) {
-    // Main content area
-    const float button_bar_height = data.terminal.visible ? 0.0f : 25.0f;
-    ImGui::BeginChild("PanelContent", ImVec2(0, -button_bar_height), false);
-    tasks[selected_task].DrawPanel(data);
-    ImGui::EndChild();
-
-    // Show "Show Terminal" button at bottom when terminal is hidden
-    if (!data.terminal.visible) {
-      ImGui::Separator();
-      if (ImGui::Button("Show Terminal", ImVec2(150, 0))) {
-        data.terminal.visible = true;
-      }
-    }
+  if (tree.selected >= 0 && tree.selected < (int)tree.tasks.size()) {
+    TaskHandle &t = tree.tasks[tree.selected];
+    int idx = t.selected_tab;
+    if (!t.tabs.empty() && (idx < 0 || idx >= (int)t.tabs.size()))
+      idx = 0;
+    assert(t.Draw && "task must provide Draw");
+    t.Draw(data, idx);
   }
 
   ImGui::End();
-
-  // Right bottom: Terminal (only when visible)
-  if (data.terminal.visible) {
-    ImGui::SetNextWindowPos(ImVec2(200, panel_height));
-    ImGui::SetNextWindowSize(ImVec2(display_w - 200, terminal_height));
-    ImGui::Begin("Terminal", nullptr, ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
-
-    // Control buttons
-    if (ImGui::Button("Clear")) {
-      data.terminal.Clear();
-    }
-    ImGui::SameLine();
-    bool auto_scroll = data.terminal.IsAutoScroll();
-    if (ImGui::Checkbox("Auto-scroll", &auto_scroll)) {
-      data.terminal.SetAutoScroll(auto_scroll);
-    }
-    ImGui::SameLine();
-    ImGui::Dummy(ImVec2(20, 0));
-    ImGui::SameLine();
-    if (ImGui::Button("Hide")) {
-      data.terminal.visible = false;
-    }
-
-    // Drag separator (static colors)
-    static const ImVec4 splitter_col = ImVec4(0.3f, 0.3f, 0.3f, 0.5f);
-    static const ImVec4 splitter_hover = ImVec4(0.4f, 0.4f, 0.4f, 0.7f);
-    static const ImVec4 splitter_active = ImVec4(0.5f, 0.5f, 0.5f, 0.9f);
-
-    ImGui::PushStyleColor(ImGuiCol_Button, splitter_col);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, splitter_hover);
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, splitter_active);
-    ImGui::Button("##splitter", ImVec2(-1, 4));
-    const bool is_hovered = ImGui::IsItemHovered();
-    const bool is_active = ImGui::IsItemActive();
-    ImGui::PopStyleColor(3);
-
-    if (is_hovered) {
-      ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeNS);
-    }
-    if (is_active) {
-      float delta = ImGui::GetIO().MouseDelta.y;
-      data.terminal.height_ratio -= delta / display_h;
-      data.terminal.height_ratio = std::max(0.1f, std::min(0.5f, data.terminal.height_ratio));
-    }
-
-    // Terminal output
-    ImGui::BeginChild("TerminalOutput", ImVec2(0, 0), false, ImGuiWindowFlags_HorizontalScrollbar);
-    data.terminal.ReadLines([](const std::vector<TaskTerminal::Line> &lines) {
-      for (const auto &line : lines) {
-        ImGui::TextColored(ImVec4(line.color.r, line.color.g, line.color.b, line.color.a), "%s", line.text.c_str());
-      }
-    });
-    if (data.terminal.IsAutoScroll() && ImGui::GetScrollY() >= ImGui::GetScrollMaxY()) {
-      ImGui::SetScrollHereY(1.0f);
-    }
-    ImGui::EndChild();
-
-    ImGui::End();
-  }
 }
 
 } // namespace GUI

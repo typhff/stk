@@ -38,8 +38,9 @@
  *   数学性质:保持秩估计的无偏性 E[r̂] = r
  *
  * 【重建接口】
- *   四大族(CDF / PDF / ICDF / QDF),使用 PCHIP 重建方法:
- *   PCHIP:单调三次 Hermite 插值(C¹平滑),保单调,快速
+ *   四大族(CDF / PDF / ICDF / QDF),使用 阶梯求值 + 高斯核平滑:
+ *   经验阶梯 CDF/广义逆 在均匀网格上直接求值,再做固定核高斯滤波
+ *   (≡ 加权样本 KDE) —— 连续/离散统一, 点质量呈等面积窄峰而非被插值抹平
  *
  * 【参考文献】
  *   [1] Karnin, Lang, Liberty. "Optimal Quantile Approximation in Streams"
@@ -160,7 +161,8 @@ public:
    *   批量接口允许实现层面优化(如延迟排序、批量晋升),
    *   减少 compaction 的排序开销。
    */
-  void addBatch(const std::vector<float> &X);
+  void addBatch(const float *X, size_t m);
+  void addBatch(const std::vector<float> &X) { addBatch(X.data(), X.size()); }
 
   /**
    * mergeWith
@@ -215,7 +217,7 @@ public:
    * exportCDF — 导出累积分布函数 F(x)
    *
    * 【数学定义】F(x) = P(X ≤ x),单调非减,F(-∞)=0, F(+∞)=1
-   * 【算法】PCHIP 单调三次 Hermite 插值(C¹平滑)
+   * 【算法】经验阶梯 CDF 网格求值 + 高斯核平滑 (≡ 加权样本 KDE)
    * 【输出】{x ∈ [min,max], F ∈ [0,1], n=n_recon}
    * 【前提】!empty()
    */
@@ -225,7 +227,7 @@ public:
    * exportPDF — 导出概率密度函数 f(x) = dF/dx
    *
    * 【数学定义】f(x) ≥ 0,∫ f(x)dx = 1
-   * 【算法】从 PCHIP 平滑的 CDF 差分得到
+   * 【算法】从核平滑的阶梯 CDF 差分得到 (点质量 → 等面积窄峰)
    * 【输出】{x ∈ [min,max], f ≥ 0, n=n_recon-1}
    * 【前提】!empty()
    */
@@ -235,7 +237,7 @@ public:
    * exportICDF — 导出逆累积分布函数 Q(u) = F^{-1}(u)
    *
    * 【数学定义】Q(u) = inf{x: F(x)≥u},单调非减,Q(0)=min, Q(1)=max
-   * 【算法】PCHIP 单调三次 Hermite 插值(C¹平滑)
+   * 【算法】广义逆阶梯求值 + 高斯核平滑 (与 CDF 侧对偶)
    * 【输出】{u ∈ [0,1], Q ∈ [min,max], n=n_recon}
    * 【前提】!empty()
    */
@@ -245,7 +247,7 @@ public:
    * exportQDF — 导出分位密度函数 ρ(u) = dQ/du = 1/f(Q(u))
    *
    * 【数学定义】ρ(u) ≥ 0,通过 ICDF 导数估计密度(对偶于 PDF)
-   * 【算法】从 PCHIP 平滑的 ICDF 差分得到
+   * 【算法】从核平滑的阶梯 ICDF 差分得到
    * 【输出】{u ∈ [0,1], ρ ≥ 0, n=n_recon-1}
    * 【前提】!empty()
    */
@@ -435,7 +437,9 @@ private:
   static void densityFromCumulative(const float *x, const float *y, size_t n,
                                     float *x_mid, float *density);
 
-  // 高斯滤波
+  // 高斯滤波 (CDF/ICDF 重建共用 σ; radius 公式与 gaussianBlur1D 内部一致, CDF 侧留白依赖它)
+  float blurSigma() const noexcept { return resolution_ * CDF_BLUR_RADIUS_RATIO / 3.0f; }
+  static int blurRadius(float sigma) noexcept { return static_cast<int>(std::ceil(3.0f * sigma)); }
   static void gaussianBlur1D(std::vector<float> &data, float sigma);
 
   // ----------------
@@ -620,8 +624,8 @@ inline void KLLcache::compact(size_t idx) {
   compactIfNeeded(idx + 1);
 }
 
-inline void KLLcache::addBatch(const std::vector<float> &X) {
-  if (X.empty()) [[unlikely]]
+inline void KLLcache::addBatch(const float *X, size_t m) {
+  if (m == 0) [[unlikely]]
     return;
 
   invalidateCache();
@@ -629,7 +633,7 @@ inline void KLLcache::addBatch(const std::vector<float> &X) {
   // 批量计算 min/max(向量化友好)
   float batch_min = X[0];
   float batch_max = X[0];
-  for (size_t i = 1; i < X.size(); ++i) {
+  for (size_t i = 1; i < m; ++i) {
     if (X[i] < batch_min)
       batch_min = X[i];
     if (X[i] > batch_max)
@@ -646,21 +650,21 @@ inline void KLLcache::addBatch(const std::vector<float> &X) {
       max_ = batch_max;
   }
 
-  assert(count_ <= ((std::numeric_limits<uint64_t>::max)() - X.size()));
-  count_ += X.size();
+  assert(count_ <= ((std::numeric_limits<uint64_t>::max)() - m));
+  count_ += m;
 
   // 批量插入到 level 0,保持 size ≤ k+1
   // 每层已 reserve 2k,插入到 k+1 无 reallocation
   // 大 batch 会分批处理:插满 k+1 → compact → 继续
   auto &buf = levels_[0].buffer;
   size_t idx = 0;
-  while (idx < X.size()) {
+  while (idx < m) {
     // 计算可插入数量(插入到 k+1 触发 compact)
     size_t remaining = capacity_ + 1 - buf.size();
-    size_t to_insert = (std::min)(remaining, X.size() - idx);
+    size_t to_insert = (std::min)(remaining, m - idx);
 
     // 批量插入(无 reallocation,因为 capacity = 2k > k+1)
-    buf.insert(buf.end(), X.begin() + idx, X.begin() + idx + to_insert);
+    buf.insert(buf.end(), X + idx, X + idx + to_insert);
     idx += to_insert;
 
     // 满了就 compact(减半)
@@ -1187,7 +1191,7 @@ inline void KLLcache::gaussianBlur1D(std::vector<float> &data, float sigma) {
   if (sigma <= 0.0f || data.size() < 2)
     return;
 
-  int radius = static_cast<int>(std::ceil(3.0f * sigma));
+  int radius = blurRadius(sigma);
   int len = static_cast<int>(data.size());
   std::vector<float> kernel(2 * radius + 1);
   std::vector<float> temp(data.size());
@@ -1328,9 +1332,12 @@ inline void KLLcache::buildCache() const {
 // ════════════════════════════════════════════════════════════════════════════
 
 /**
- * buildCDF_PCHIP — PCHIP方法重建CDF
+ * buildCDF_PCHIP — 重建CDF: 经验阶梯 CDF 网格求值 + 高斯核平滑
  *
- * 【算法】从稀疏knots用PCHIP插值到resolution个均匀点
+ * 【算法】阶梯 CDF (右连续) 在 resolution 个均匀点上直接求值, 再高斯滤波。
+ *   等价于对加权样本做固定带宽 KDE 的 CDF —— 连续/离散统一:
+ *   点质量 (如 0/1 特征) 保持垂直跳变 → 滤波后成等面积窄峰,
+ *   不再被跨空隙插值抹成斜线 (伪均匀分布)。
  */
 inline void KLLcache::buildCDF_PCHIP() const {
   const size_t n = resolution_;
@@ -1346,26 +1353,36 @@ inline void KLLcache::buildCDF_PCHIP() const {
     return;
   }
 
-  // 均匀采样 x 轴
-  float dx = (max_ - min_) / static_cast<float>(n - 1);
+  // 均匀采样 x 轴 (末点强制 = max_, 抵消浮点累加误差, 保证扫尾覆盖全部 knots)
+  const float dx = (max_ - min_) / static_cast<float>(n - 1);
+  for (size_t i = 0; i < n; i++)
+    cache_.cdf_pchip_x[i] = (i + 1 == n) ? max_ : min_ + static_cast<float>(i) * dx;
+
+  // 阶梯求值进两侧各带 pad (= 滤波半径) 个格留白的暂存 (左 F ≡ 0, 右 F ≡ F(max)):
+  // 直接在 [min, max] 网格上滤波时端点质量的跳变正落网格边界 —— 左端 F 从第一格起就是
+  // P(min), 镜像边界视为常数 → 导数 0, 最大质量点 (如 0/1 特征的 0) 反而无峰; 右端跳变成
+  // 孤立尖刺, 峰高只剩零头. 留白后阶梯完整落在核支撑内, 滤波完再切回 [min, max] 段 (x 域不变)
+  const float sigma = blurSigma();
+  const size_t pad = static_cast<size_t>(blurRadius(sigma));
+  static thread_local std::vector<float> padded;
+  padded.assign(n + 2 * pad, 0.0f);
+
+  // F(x) = max{F_j : x_j ≤ x}; 网格与 knots 皆升序 → 双指针一遍 O(n+m)
+  const size_t m = cache_.cdf_x.size();
+  size_t j = 0;
+  float F = 0.0f;
   for (size_t i = 0; i < n; i++) {
-    cache_.cdf_pchip_x[i] = min_ + static_cast<float>(i) * dx;
+    while (j < m && cache_.cdf_x[j] <= cache_.cdf_pchip_x[i]) {
+      F = cache_.cdf_F[j];
+      ++j;
+    }
+    padded[pad + i] = F;
   }
+  std::fill(padded.begin() + static_cast<std::ptrdiff_t>(pad + n), padded.end(), F);
 
-  // PCHIP 插值
-  static thread_local std::vector<float> slopes, widths, deltas;
-  pchipSlopes(cache_.cdf_x, cache_.cdf_F, slopes, widths, deltas);
-  pchipEval(cache_.cdf_pchip_x, cache_.cdf_x, cache_.cdf_F, slopes,
-            cache_.cdf_pchip_F, nullptr);
-
-  // Clamp to [0, 1]
-  for (size_t i = 0; i < n; i++) {
-    cache_.cdf_pchip_F[i] = std::clamp(cache_.cdf_pchip_F[i], 0.0f, 1.0f);
-  }
-
-  // 高斯滤波平滑(自适应sigma)
-  float adaptive_sigma = resolution_ * CDF_BLUR_RADIUS_RATIO / 3.0f; // radius ≈ 3*sigma
-  gaussianBlur1D(cache_.cdf_pchip_F, adaptive_sigma);
+  // 高斯滤波平滑: 阶梯 + 固定核 ≡ 加权样本 KDE (留白 = 半径, 镜像边界只碰常数段)
+  gaussianBlur1D(padded, sigma);
+  std::copy_n(padded.begin() + static_cast<std::ptrdiff_t>(pad), n, cache_.cdf_pchip_F.begin());
 }
 
 /**
@@ -1393,9 +1410,11 @@ inline void KLLcache::buildPDF_PCHIP() const {
 }
 
 /**
- * buildICDF_PCHIP — PCHIP方法重建ICDF
+ * buildICDF_PCHIP — 重建ICDF: 广义逆阶梯求值 + 高斯核平滑
  *
- * 【算法】从稀疏knots用PCHIP插值到resolution个均匀点
+ * 【算法】广义逆 Q(u) = min{Q_j : u_j ≥ u} 在 resolution 个均匀点上求值,
+ *   再高斯滤波。与 CDF 侧对偶: 点质量在 u 轴呈平台 (真实分位),
+ *   不再被跨平台插值出不存在的中间取值。
  */
 inline void KLLcache::buildICDF_PCHIP() const {
   const size_t n = resolution_;
@@ -1406,28 +1425,25 @@ inline void KLLcache::buildICDF_PCHIP() const {
     return;
   }
 
-  // 均匀采样概率轴 [u_min, u_max]
+  // 均匀采样概率轴 [u_min, u_max] (末点强制 = u_max, 抵消浮点累加误差)
   float u_min = cache_.icdf_u.front();
   float u_max = cache_.icdf_u.back();
   float du = (u_max - u_min) / static_cast<float>(n - 1);
   for (size_t i = 0; i < n; i++) {
-    cache_.icdf_pchip_u[i] = u_min + static_cast<float>(i) * du;
+    cache_.icdf_pchip_u[i] = (i + 1 == n) ? u_max : u_min + static_cast<float>(i) * du;
   }
 
-  // PCHIP 插值
-  static thread_local std::vector<float> slopes, widths, deltas;
-  pchipSlopes(cache_.icdf_u, cache_.icdf_Q, slopes, widths, deltas);
-  pchipEval(cache_.icdf_pchip_u, cache_.icdf_u, cache_.icdf_Q, slopes,
-            cache_.icdf_pchip_Q, nullptr);
-
-  // Clamp to [min, max]
+  // 阶梯求值: Q(u) = min{Q_j : u_j ≥ u}; 网格与 knots 皆升序 → 双指针一遍 O(n+m)
+  const size_t m = cache_.icdf_u.size();
+  size_t j = 0;
   for (size_t i = 0; i < n; i++) {
-    cache_.icdf_pchip_Q[i] = std::clamp(cache_.icdf_pchip_Q[i], min_, max_);
+    while (j + 1 < m && cache_.icdf_u[j] < cache_.icdf_pchip_u[i])
+      ++j;
+    cache_.icdf_pchip_Q[i] = cache_.icdf_Q[j];
   }
 
-  // 高斯滤波平滑（自适应sigma)
-  float adaptive_sigma = resolution_ * CDF_BLUR_RADIUS_RATIO / 3.0f; // radius ≈ 3*sigma
-  gaussianBlur1D(cache_.icdf_pchip_Q, adaptive_sigma);
+  // 高斯滤波平滑 (u 轴两端本就是 Q = min / max 的平台, 镜像边界即正确延拓, 无需留白)
+  gaussianBlur1D(cache_.icdf_pchip_Q, blurSigma());
 }
 
 /**

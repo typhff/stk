@@ -1,6 +1,5 @@
 // Encoding Service Implementation
 #include "gui/task_database/services/EncodingService.hpp"
-#include "gui/task_terminal/TaskTerminal.hpp"
 #include "misc/cross_platform.hpp"
 #include "misc/logging.hpp"
 #include "shared/SharedData.hpp"
@@ -15,8 +14,8 @@
 
 namespace GUI::Database {
 
-EncodingService::EncodingService(SharedData &data, TaskTerminal *term)
-    : data_(data), terminal_(term) {
+EncodingService::EncodingService(SharedData &data)
+    : data_(data) {
   // Scan operations now in Asset class
 }
 
@@ -32,9 +31,9 @@ void EncodingService::start_encoding(int num_workers, bool skip_existing) {
   skip_existing_ = skip_existing;
   start_time_ = std::chrono::steady_clock::now();
 
-  // Enable High Performance Mode: GUI sleeps, all CPU for encoding
+  // Enable High Performance Mode: GUI low-refresh, workers own cores
   data_.EnableHighPerformanceMode();
-  std::cout << "[High Performance Mode] Enabled - GUI thread sleeping\n"
+  std::cout << "[High Performance Mode] Enabled - GUI low-refresh\n"
             << std::endl;
 
   // 大内存假设 (不为小机器妥协): 各 worker 并发解压+解码的工作集要装得下.
@@ -47,9 +46,12 @@ void EncodingService::start_encoding(int num_workers, bool skip_existing) {
 
   // Launch encoding in background thread
   encoding_thread_ = std::async(std::launch::async, [this]() {
+    const size_t target_dates = data_.asset.backtest.required_dates.size();
+    assert(target_dates > 0 && "编码前必须先完成回测区间覆盖扫描");
+
     std::cout << "\n=== Encoding Started ===\n"
               << "Workers: " << num_workers_ << " | Assets: " << data_.asset.items.size()
-              << " | Dates: " << data_.asset.all_dates.size() << "\n"
+              << " | Backtest dates: " << target_dates << "\n"
               << std::endl;
 
     // Initialize logger for all encoding workers (shared log file)
@@ -64,10 +66,10 @@ void EncodingService::start_encoding(int num_workers, bool skip_existing) {
     // 解码. 解压在 worker 侧并行 — 单条 unrar 流喂不满几十个核, 归档在
     // NVMe 上多路并发直读也没有寻道代价 (见 encoding_worker.hpp).
     // ------------------------------------------------------------------
-    // 汇总行以天为单位, 总量 = 全部日期数 (开跑即精确);
+    // 汇总行以天为单位, 总量 = 回测区间交易日;
     // 附注显示最老在编天的资产进度, 由 producer/worker 维护.
     progress_ = std::make_shared<misc::ParallelProgress>(num_workers_, 100, "days");
-    progress_->set_summary_total(data_.asset.all_dates.size(), true);
+    progress_->set_summary_total(target_dates, true);
 
     EncodeStats stats;
 
@@ -129,21 +131,15 @@ void EncodingService::start_encoding(int num_workers, bool skip_existing) {
                 << std::endl;
     }
 
-    // 把本轮动过的天交给增量扫描 (见 Asset::binary.dirty_dates)
-    {
-      std::lock_guard<std::mutex> lock(stats.days_mutex);
-      data_.asset.binary.dirty_dates.insert(stats.days_touched.begin(),
-                                            stats.days_touched.end());
-    }
-
     // Trigger scan callback after encoding completion
+    // (扫描整体重建, 动过的天由目录 mtime 与 .stat 自己对账, 不用在这里告诉它)
     if (scan_callback_) {
       scan_callback_();
     }
 
-    // Disable High Performance Mode: GUI resumes
+    // Disable High Performance Mode: GUI full-refresh
     data_.DisableHighPerformanceMode();
-    std::cout << "\n[High Performance Mode] Disabled - GUI thread resumed\n"
+    std::cout << "\n[High Performance Mode] Disabled - GUI full-refresh\n"
               << std::endl;
   });
 }
@@ -170,14 +166,13 @@ void EncodingService::stop_encoding() {
 EncodingProgress EncodingService::get_progress() const {
   EncodingProgress prog;
   prog.total_assets = data_.asset.items.size();
-  prog.total_dates = data_.asset.all_dates.size();
-  prog.encoded_dates = data_.asset.binary.dates.size();
+  prog.total_dates = data_.asset.backtest.required_dates.size();
+  prog.encoded_dates = data_.asset.backtest.covered_dates.size();
   prog.completed_assets = 0;
 
-  // 扫描时已累加好 (见 coro_scan_binary_database). 这里每帧都会被 Encode 页
-  // 调一次, 逐帧遍历 items[].date_info (资产数 × 交易日数, 五百万量级) 会把
-  // 帧时间拖到几百毫秒 —— 与 Asset::asset_stats 同一个坑.
-  prog.total_orders = data_.asset.binary.total_orders;
+  // 扫描时已按回测区间累加好. 这里每帧都会被 Encode 页调一次, 逐帧遍历
+  // items[].date_info (资产数 × 交易日数, 五百万量级) 会把帧时间拖到几百毫秒.
+  prog.total_orders = data_.asset.binary.backtest_orders;
 
   if (status_ == EncodingStatus::Running) {
     prog.elapsed_seconds = std::chrono::duration<float>(
@@ -190,11 +185,8 @@ EncodingProgress EncodingService::get_progress() const {
 }
 
 void EncodingService::run_file_check(const std::string &archive_base_dir) {
-  if (!terminal_)
-    return;
-
   if (file_check_running_.load()) {
-    terminal_->AddLine("[File Check] Already running, please wait...", Color::Yellow());
+    std::cout << "[File Check] Already running, please wait..." << std::endl;
     return;
   }
 
@@ -206,71 +198,70 @@ void EncodingService::run_file_check(const std::string &archive_base_dir) {
 }
 
 void EncodingService::run_file_check_async(const std::string &archive_base_dir) {
-  terminal_->AddLine("========================================");
-  terminal_->AddLine("[File Check] Starting Archive Validation");
-  terminal_->AddLine("========================================");
-  terminal_->AddLine("[File Check] Archive path: " + archive_base_dir);
-  terminal_->AddLine("");
+  std::cout << "========================================\n"
+            << "[File Check] Starting Archive Validation\n"
+            << "========================================\n"
+            << "[File Check] Archive path: " << archive_base_dir << "\n"
+            << std::endl;
 
   // Step 1: Check directory exists
-  terminal_->AddLine("[File Check] Step 1: Checking archive directory...");
+  std::cout << "[File Check] Step 1: Checking archive directory..." << std::endl;
 
   // Each probe (unrar lb) does O(entries) scattered read+lseek pairs across
   // the whole archive to walk its header chain (measured via strace: ~6500
   // read+lseek pairs for a 3270-entry / 3.9GB archive). The archive store is
   // a single-actuator spinning disk, so probes run sequentially -- running
   // several concurrently thrashes the disk head (measured 359x slowdown).
-  auto progress = [this](size_t done, size_t total, const std::string &path) {
-    terminal_->AddLine("[File Check]   (" + std::to_string(done) + "/" +
-                       std::to_string(total) + ") " + path);
+  auto progress = [](size_t done, size_t total, const std::string &path) {
+    std::cout << "[File Check]   (" << done << "/" << total << ") " << path << std::endl;
   };
 
   FileCheck::FileCheckResult local_result =
       FileCheck::check_src_archives(archive_base_dir, progress);
 
   if (!local_result.archive_dir_exists) {
-    terminal_->AddLine("[File Check] ✗ Archive directory does not exist", Color::Yellow());
-    terminal_->AddLine("[File Check] Will use built binaries instead");
-    terminal_->AddLine("========================================");
+    std::cout << "[File Check] ✗ Archive directory does not exist\n"
+              << "[File Check] Will use built binaries instead\n"
+              << "========================================" << std::endl;
     file_check_result_ = local_result;
     return;
   }
 
-  terminal_->AddLine("[File Check] ✓ Archive directory exists", Color::Green());
-  terminal_->AddLine("");
+  std::cout << "[File Check] ✓ Archive directory exists\n"
+            << std::endl;
 
   // Step 2: Check required commands
-  terminal_->AddLine("[File Check] Step 2: Checking required commands (unrar, 7z, rar, gdb)...");
+  std::cout << "[File Check] Step 2: Checking required commands (unrar, 7z, rar, gdb)..." << std::endl;
   if (!local_result.commands_available) {
-    terminal_->AddLine("[File Check] ✗ Some required commands are missing", Color::Red());
-    terminal_->AddLine("[File Check] Please install: unrar, 7z, rar, gdb");
-    terminal_->AddLine("========================================");
+    std::cout << "[File Check] ✗ Some required commands are missing\n"
+              << "[File Check] Please install: unrar, 7z, rar, gdb\n"
+              << "========================================" << std::endl;
     file_check_result_ = local_result;
     return;
   }
-  terminal_->AddLine("[File Check] ✓ All required commands available", Color::Green());
-  terminal_->AddLine("");
+  std::cout << "[File Check] ✓ All required commands available\n"
+            << std::endl;
 
   // Step 3: Scan archives
-  terminal_->AddLine("[File Check] Step 3: Scanning archive files...");
-  terminal_->AddLine("[File Check] Total archives found: " + std::to_string(local_result.total_archives), Color::Green());
-  terminal_->AddLine("");
+  std::cout << "[File Check] Step 3: Scanning archive files...\n"
+            << "[File Check] Total archives found: " << local_result.total_archives << "\n"
+            << std::endl;
 
   // Step 4-7: Validate naming, format, structure, ZIP files
-  auto print_errors = [this](const std::string &step, const std::string &desc, size_t count,
-                             const std::vector<std::string> &files, const std::string &fix = "") {
-    terminal_->AddLine("[File Check] " + step + ": " + desc + "...");
+  auto print_errors = [](const std::string &step, const std::string &desc, size_t count,
+                         const std::vector<std::string> &files, const std::string &fix = "") {
+    std::cout << "[File Check] " << step << ": " << desc << "..." << std::endl;
     if (count > 0) {
-      terminal_->AddLine("[File Check] ✗ Found " + std::to_string(count) + " error(s)", Color::Red());
+      std::cout << "[File Check] ✗ Found " << count << " error(s)" << std::endl;
       if (!fix.empty())
-        terminal_->AddLine("[File Check]   Fix: " + fix);
+        std::cout << "[File Check]   Fix: " << fix << std::endl;
       for (const auto &file : files) {
-        terminal_->AddLine("[File Check]   - " + file, Color::Yellow());
+        std::cout << "[File Check]   - " << file << std::endl;
       }
     } else {
-      terminal_->AddLine("[File Check] ✓ All correct", Color::Green());
+      std::cout << "[File Check] ✓ All correct" << std::endl;
     }
-    terminal_->AddLine("");
+    std::cout << std::endl;
   };
 
   print_errors("Step 4", "Checking archive naming (YYYY/YYYYMM/YYYYMMDD.rar)",
@@ -293,20 +284,18 @@ void EncodingService::run_file_check_async(const std::string &archive_base_dir) 
                "Run py/app/FileRepair/fix_to_rar.py");
 
   // Summary
-  terminal_->AddLine("========================================");
+  std::cout << "========================================" << std::endl;
   if (local_result.passed) {
-    terminal_->AddLine("[File Check] ✓ ALL CHECKS PASSED", Color::Green());
-    terminal_->AddLine("[File Check] Valid archives: " + std::to_string(local_result.valid_archives));
+    std::cout << "[File Check] ✓ ALL CHECKS PASSED\n"
+              << "[File Check] Valid archives: " << local_result.valid_archives << std::endl;
   } else {
-    terminal_->AddLine("[File Check] ✗ SOME CHECKS FAILED", Color::Red());
-    terminal_->AddLine("[File Check] Valid: " + std::to_string(local_result.valid_archives) +
-                       " / Total: " + std::to_string(local_result.total_archives));
-    terminal_->AddLine("[File Check] Total errors: " + std::to_string(
-                                                           local_result.naming_errors + local_result.format_errors +
-                                                           local_result.structure_errors + local_result.integrity_errors +
-                                                           local_result.zip_files));
+    std::cout << "[File Check] ✗ SOME CHECKS FAILED\n"
+              << "[File Check] Valid: " << local_result.valid_archives
+              << " / Total: " << local_result.total_archives << "\n"
+              << "[File Check] Total errors: " << (local_result.naming_errors + local_result.format_errors + local_result.structure_errors + local_result.integrity_errors + local_result.zip_files)
+              << std::endl;
   }
-  terminal_->AddLine("========================================");
+  std::cout << "========================================" << std::endl;
 
   // Publish result once, atomically, at the end.
   file_check_result_ = local_result;

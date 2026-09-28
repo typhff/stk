@@ -10,7 +10,6 @@
 
 // Forward declarations
 struct SharedData;
-struct TaskTerminal;
 
 namespace GUI::Database {
 
@@ -35,6 +34,11 @@ enum class ScanStatus {
   // Final states
   Completed,
   Error
+};
+
+enum class ScanMode {
+  RecomputeCoverage, // 只用已有 binary/archive 扫描缓存重算 backtest coverage
+  RescanStorage      // 底层 binary/archive 可能变了, 重新逐日扫盘
 };
 
 // ============================================================================
@@ -121,7 +125,6 @@ class ScanService {
 private:
   SharedData &data_;
   io_context &io_;
-  TaskTerminal *terminal_;
 
   std::atomic<bool> is_scanning_{false};
   ScanStatus status_ = ScanStatus::Idle;
@@ -129,14 +132,14 @@ private:
   std::function<void()> on_complete_callback_;
 
 public:
-  ScanService(SharedData &data, io_context &io, TaskTerminal *term = nullptr);
+  ScanService(SharedData &data, io_context &io);
 
   // ============================================================================
   // Lifecycle
   // ============================================================================
 
   // Unified trigger entry (atomic protection, ignores concurrent requests)
-  void trigger_scan();
+  void trigger_scan(ScanMode mode);
 
   // Set callback to be called when scan completes
   void set_on_complete(std::function<void()> callback) { on_complete_callback_ = std::move(callback); }
@@ -161,7 +164,7 @@ private:
   mutable char status_buf_[64] = {};
 
   // Complete scan flow (coroutine)
-  awaitable<void> coro_scan();
+  awaitable<void> coro_scan(ScanMode mode);
 };
 
 } // namespace GUI::Database

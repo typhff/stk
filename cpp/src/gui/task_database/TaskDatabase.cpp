@@ -1,7 +1,6 @@
 #include "gui/task_database/TaskDatabase.hpp"
 #include "gui/Tasks.hpp"
 #include "gui/coro/CoroManager.hpp"
-#include "gui/task_database/services/AssetLoader.hpp"
 #include "gui/task_database/services/EncodingService.hpp"
 #include "gui/task_database/services/FundamentalService.hpp"
 #include "gui/task_database/services/L2DatabaseService.hpp"
@@ -54,7 +53,7 @@ public:
     return "Database";
   }
 
-  // 与 DrawPanel/选中态解耦: 创建后立即起后台检查 (基本面 sync → L2 scan),
+  // 与 DrawTab/选中态解耦: 创建后立即起后台检查 (基本面 sync → L2 scan),
   // 不需要用户手动点开 Database 页面. Init 只调一次 (initialized_ 兜底),
   // 顺序依赖见 Tasks.cpp::CreateAllTasks (Settings 先落盘配置到内存).
   void Init(SharedData &data) {
@@ -75,11 +74,57 @@ public:
     is_expanded_ = false;
   }
 
-  void DrawPanel(SharedData &data) {
-    // Services 已在 Init() 里提前起好, 中途打开本页只管渲染当前进度.
-    RenderUI();
+  // 每帧 (无论选中): 聚合服务状态 → taskstate.database (左栏标签/使能同帧读)
+  void Update(SharedData & /*data*/) {
+    if (state_mgr_)
+      state_mgr_->refresh_state();
+    UpdateTaskState();
+  }
 
-    // Handle encoding trigger from UI
+  // Enabled: 左栏叶子是否可点, 直读 StateManager 的解锁进度 (Update 同帧已刷新)
+  // idx: -1=任务行(不可点选, 恒真) 0=Overview 1=Encode 2=Table 3=Browser
+  bool Enabled(const SharedData & /*data*/, int idx) const {
+    if (idx <= 0)
+      return true; // 任务行 / Overview 永远可用
+    if (!state_mgr_)
+      return false;
+    const auto &tabs = state_mgr_->get_state().tabs;
+    switch (idx) {
+    case 1:
+      return tabs.can_access_encode;
+    case 2:
+      return tabs.can_access_table;
+    case 3:
+      return tabs.can_access_browser;
+    }
+    return false;
+  }
+
+  // Status: 行状态标签. idx == -1 任务行 (总体), 0 Overview (基本面), 1 Encode
+  // (编码进度/覆盖检查结果), 2 Table / 3 Browser (纯浏览: 前置计算中显示进行中,
+  // 解锁后 done, 锁定且无在跑 none)
+  TaskStatus Status(const SharedData &data, int idx) const {
+    switch (idx) {
+    case -1:
+      return TaskLevelStatus(data);
+    case 0:
+      return OverviewStatus();
+    case 1:
+      return EncodeStatus(data);
+    case 2:
+      return BrowseStatus(data, state_mgr_ && state_mgr_->get_state().tabs.can_access_table);
+    case 3:
+      return BrowseStatus(data, state_mgr_ && state_mgr_->get_state().tabs.can_access_browser);
+    }
+    return {};
+  }
+
+  // Draw: 渲染指定 tab (状态头 + 对应 DrawTabX) + 处理编码触发
+  void Draw(SharedData &data, int idx) {
+    assert(idx >= 0 && idx < 4);
+    RenderUI(idx);
+
+    // Handle encoding trigger from UI (Encode tab 设置 trigger_start)
     if (encode_state_.trigger_start && encoding_svc_ && !encoding_svc_->is_running()) {
       encode_state_.trigger_start = false;
 
@@ -100,7 +145,7 @@ private:
   // A 轴/日历来自 parquet 数据源; 成功后补扫 L2 (日历可能延长, 覆盖判定要重算)
   void TriggerRefreshFlow() {
     auto &ts = data_->taskstate.database;
-    if (ts.json_update_inflight || !fundamental_svc_)
+    if (ts.json_update_inflight || ts.l2_scan_inflight || !state_mgr_)
       return;
 
     auto &io = coro_mgr_->GetIoContext();
@@ -115,15 +160,9 @@ private:
             ~FlagReset() { flag = false; }
           } update_reset{ts.json_update_inflight};
 
-          co_await fundamental_svc_->update_all();
-          if (fundamental_svc_->is_ready()) {
-            // 新上市的股票在这里追加到 A 轴尾部, 再重建 items
-            AssetLoader::load(*data_);
-            scan_svc_->trigger_scan();
-          }
-          state_mgr_->refresh_state();
+          co_await state_mgr_->sync_and_scan(ScanMode::RecomputeCoverage);
           UpdateTaskState();
-        }(),
+        },
         boost::asio::detached);
   }
 
@@ -132,18 +171,19 @@ private:
 
     // Create services (in dependency order)
     fundamental_svc_ = std::make_unique<FundamentalService>(io, data);
-    scan_svc_ = std::make_unique<ScanService>(data, io, &data.terminal);
-    encoding_svc_ = std::make_unique<EncodingService>(data, &data.terminal);
+    scan_svc_ = std::make_unique<ScanService>(data, io);
+    encoding_svc_ = std::make_unique<EncodingService>(data);
     l2_svc_ = std::make_unique<L2DatabaseService>(data);
     state_mgr_ = std::make_unique<StateManager>(data, fundamental_svc_.get(), scan_svc_.get());
 
     // Set encoding completion callback to trigger scan
     encoding_svc_->set_scan_callback([this]() {
-      scan_svc_->trigger_scan();
+      scan_svc_->trigger_scan(ScanMode::RescanStorage);
     });
 
     // Set scan completion callback to update task state
     scan_svc_->set_on_complete([this]() {
+      state_mgr_->refresh_state();
       UpdateTaskState();
     });
 
@@ -155,11 +195,13 @@ private:
           co_await state_mgr_->initialize();
           // Update task state after initialization completes
           UpdateTaskState();
-        }(),
+        },
         boost::asio::detached);
   }
 
   void UpdateTaskState() {
+    if (!data_)
+      return; // Init 前 (第一帧不会发生: Init 在 CreateAllTasks 里已跑)
     auto &ts = data_->taskstate.database;
 
     if (!state_mgr_ || !scan_svc_) {
@@ -175,11 +217,17 @@ private:
     ts.binary_pass = (check_result.status == DatabaseStatus::Pass);
     ts.all_json_ready = state.all_json_ready();
 
-    // Update status
-    if (check_result.status == DatabaseStatus::Error ||
-        check_result.status == DatabaseStatus::NoData ||
-        check_result.status == DatabaseStatus::NeedArchive) {
+    // Update status (busy 态优先: 流水线顺序 基本面同步 → L2 扫描)
+    if (ts.json_update_inflight) {
+      ts.status = TaskState::Database::Status::Syncing;
+    } else if (ts.l2_scan_inflight || scan_svc_->is_scanning()) {
+      ts.status = TaskState::Database::Status::Scanning;
+    } else if (check_result.status == DatabaseStatus::Error ||
+               check_result.status == DatabaseStatus::NoData ||
+               check_result.status == DatabaseStatus::NeedArchive) {
       ts.status = TaskState::Database::Status::Error;
+    } else if (check_result.status == DatabaseStatus::Unchecked) {
+      ts.status = TaskState::Database::Status::NotScanned;
     } else if (check_result.status != DatabaseStatus::Pass || !state.all_json_ready()) {
       ts.status = TaskState::Database::Status::Incomplete;
     } else {
@@ -187,15 +235,98 @@ private:
     }
   }
 
-  void RenderUI() {
+  // 任务行标签: taskstate.database.status → (Kind, text)
+  TaskStatus TaskLevelStatus(const SharedData &data) const {
+    switch (data.taskstate.database.status) {
+    case TaskState::Database::Status::Initializing:
+      return {TaskStatus::Kind::Muted, "initializing"};
+    case TaskState::Database::Status::Syncing:
+      return {TaskStatus::Kind::Busy, "syncing"};
+    case TaskState::Database::Status::Scanning:
+      return {TaskStatus::Kind::Busy, "scanning"};
+    case TaskState::Database::Status::NotScanned:
+      return {TaskStatus::Kind::Warn, "not scanned"};
+    case TaskState::Database::Status::Incomplete:
+      return {TaskStatus::Kind::Warn, "incomplete"};
+    case TaskState::Database::Status::Error:
+      return {TaskStatus::Kind::Error, "error"};
+    case TaskState::Database::Status::Ready:
+      return {TaskStatus::Kind::Ready, "done"};
+    case TaskState::Database::Status::None:
+      break;
+    }
+    return {};
+  }
+
+  // Overview 子行标签: 基本面流水线状态 (BigQuant + Tushare → AssetInfo)
+  TaskStatus OverviewStatus() const {
+    if (!fundamental_svc_)
+      return {TaskStatus::Kind::Muted, "initializing"};
+    switch (fundamental_svc_->get_state().status) {
+    case FundamentalStatus::Idle:
+      return {TaskStatus::Kind::Muted, "idle"};
+    case FundamentalStatus::Updating:
+      return {TaskStatus::Kind::Busy, "updating"};
+    case FundamentalStatus::Building:
+      return {TaskStatus::Kind::Busy, "building"};
+    case FundamentalStatus::Ready:
+      return {TaskStatus::Kind::Ready, "done"};
+    case FundamentalStatus::Error:
+      return {TaskStatus::Kind::Error, "error"};
+    }
+    return {};
+  }
+
+  // Encode 子行标签: 编码进行中显示进度, 否则显示 L2 覆盖检查结果
+  TaskStatus EncodeStatus(const SharedData &data) const {
+    if (encoding_svc_ && encoding_svc_->is_running()) {
+      auto p = encoding_svc_->get_progress();
+      int pct = p.total_assets > 0 ? (int)(100 * p.completed_assets / p.total_assets) : 0;
+      return {TaskStatus::Kind::Busy, "encoding " + std::to_string(pct) + "%"};
+    }
+    if (data.taskstate.database.l2_scan_inflight || (scan_svc_ && scan_svc_->is_scanning()))
+      return {TaskStatus::Kind::Busy, "scanning"};
+    if (!scan_svc_)
+      return {};
+    switch (scan_svc_->get_last_check_result().status) {
+    case DatabaseStatus::Unchecked:
+      return {}; // 未扫描时任务行已有 not scanned, 子行不重复
+    case DatabaseStatus::Pass:
+      return {TaskStatus::Kind::Ready, "done"};
+    case DatabaseStatus::Incomplete:
+      return {TaskStatus::Kind::Warn, "incomplete"};
+    case DatabaseStatus::NotEncoded:
+      return {TaskStatus::Kind::Warn, "not encoded"};
+    case DatabaseStatus::NeedArchive:
+      return {TaskStatus::Kind::Error, "need archive"};
+    case DatabaseStatus::NoData:
+    case DatabaseStatus::Error:
+      return {TaskStatus::Kind::Error, "error"};
+    }
+    return {};
+  }
+
+  // Table / Browser 子行标签: 纯浏览页, 状态跟随前置计算.
+  // 前置 (基本面同步 / L2 扫描) 在跑 → 显示进行中; 解锁后 → done; 锁定且无在跑 → none
+  TaskStatus BrowseStatus(const SharedData &data, bool can_access) const {
+    if (data.taskstate.database.json_update_inflight ||
+        (fundamental_svc_ && fundamental_svc_->is_busy()))
+      return {TaskStatus::Kind::Busy, "syncing"};
+    if (data.taskstate.database.l2_scan_inflight ||
+        (scan_svc_ && scan_svc_->is_scanning()))
+      return {TaskStatus::Kind::Busy, "scanning"};
+    if (can_access)
+      return {TaskStatus::Kind::Ready, "done"};
+    return {};
+  }
+
+  void RenderUI(int idx) {
     if (!state_mgr_) {
       ImGui::TextDisabled("Initializing services...");
       return;
     }
 
-    // Refresh state before rendering
-    state_mgr_->refresh_state();
-    UpdateTaskState();
+    // 状态已在 Update (帧首) 刷新, 这里只读
     const auto &state = state_mgr_->get_state();
 
     // Get database check result from scan service
@@ -273,57 +404,33 @@ private:
 
     ImGui::Separator();
 
-    // TabBar structure (流水线顺序: Overview 基本面 → Encode L2 → Table/Browser)
-    if (ImGui::BeginTabBar("DatabaseTabs", ImGuiTabBarFlags_None)) {
-      // Get tab access control (managed centrally)
-      const auto &tabs = state.tabs;
+    const auto &tabs = state.tabs;
 
-      // Overview tab (基本面面板) - 流水线第一步, 永远可进
-      if (ImGui::BeginTabItem("Overview")) {
-        DrawTabOverview();
-        ImGui::EndTabItem();
-      }
-
-      // Encode tab - 基本面 Ready 后解锁 (覆盖检查依赖交易日历)
-      ImGui::BeginDisabled(!tabs.can_access_encode);
-      if (ImGui::BeginTabItem("Encode")) {
-        if (tabs.can_access_encode)
-          DrawTabEncode();
-        ImGui::EndTabItem();
-      }
-      ImGui::EndDisabled();
-
-      if (!tabs.can_access_encode && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Sync fundamental data in Overview tab first");
-      }
-
-      // Table tab - 基本面 Ready 且已扫描过一遍 (不要求 L2 覆盖 Pass)
-      ImGui::BeginDisabled(!tabs.can_access_table);
-      if (ImGui::BeginTabItem("Table")) {
-        if (tabs.can_access_table)
-          DrawTabTable();
-        ImGui::EndTabItem();
-      }
-      ImGui::EndDisabled();
-
-      if (!tabs.can_access_table && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Requires fundamental data ready and at least one coverage scan (Encode tab)");
-      }
-
-      // Browser tab - 基本面 Ready 且已扫描过一遍 (不要求 L2 覆盖 Pass, Browser 本身就是来看覆盖缺口的)
-      ImGui::BeginDisabled(!tabs.can_access_browser);
-      if (ImGui::BeginTabItem("Browser")) {
-        if (tabs.can_access_browser)
-          DrawTabBrowser();
-        ImGui::EndTabItem();
-      }
-      ImGui::EndDisabled();
-
-      if (!tabs.can_access_browser && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-        ImGui::SetTooltip("Requires fundamental data ready and at least one coverage scan (Encode tab)");
-      }
-
-      ImGui::EndTabBar();
+    // 渲染当前选中 tab (左栏已按 can_access_* 屏蔽未解锁项, 这里直接分发)
+    switch (idx) {
+    case 0:
+      DrawTabOverview();
+      break;
+    case 1:
+      if (tabs.can_access_encode)
+        DrawTabEncode();
+      else
+        ImGui::TextDisabled("Sync fundamental data in Overview tab first");
+      break;
+    case 2:
+      if (tabs.can_access_table)
+        DrawTabTable();
+      else
+        ImGui::TextDisabled("Requires fundamental data ready and at least one coverage scan (Encode tab)");
+      break;
+    case 3:
+      if (tabs.can_access_browser)
+        DrawTabBrowser();
+      else
+        ImGui::TextDisabled("Requires fundamental data ready and at least one coverage scan (Encode tab)");
+      break;
+    default:
+      break;
     }
   }
 
@@ -335,28 +442,19 @@ private:
     }
 
     bool update_clicked = false;
-    bool refresh_scan = false;
 
     auto &ts = data_->taskstate.database;
-    bool busy = ts.json_update_inflight || fundamental_svc_->is_busy();
-    bool scan_busy = ts.l2_scan_inflight;
+    bool busy = ts.json_update_inflight || ts.l2_scan_inflight ||
+                fundamental_svc_->is_busy() || scan_svc_->is_scanning();
 
     RenderTabOverview(
         fundamental_svc_->get_state(),
-        &update_clicked, &refresh_scan,
-        busy,
-        scan_busy);
+        &update_clicked,
+        busy);
 
     // Handle button events
     if (update_clicked && !busy) {
       TriggerRefreshFlow();
-    }
-
-    if (refresh_scan && !ts.json_update_inflight && !ts.l2_scan_inflight) {
-      // Assets are already scanned in StateManager::initialize()
-      // No need for async operation, just refresh state directly
-      state_mgr_->refresh_state();
-      UpdateTaskState();
     }
   }
 
@@ -397,14 +495,16 @@ TaskHandle CreateDatabaseTask() {
 
   TaskHandle handle;
   handle.name = instance->GetName();
-  handle.task_instance = instance.get();
   handle.storage = instance;
+  // 子项 (叶子) 顺序: Overview / Encode / Table / Browser
+  handle.tabs = {"Overview", "Encode", "Table", "Browser"};
   handle.Init = [instance](SharedData &data) { instance->Init(data); };
+  handle.Update = [instance](SharedData &data) { instance->Update(data); };
   handle.OnExpand = [instance]() { instance->OnExpand(); };
   handle.OnCollapse = [instance]() { instance->OnCollapse(); };
-  handle.DrawPanel = [instance](SharedData &data) {
-    instance->DrawPanel(data);
-  };
+  handle.Status = [instance](const SharedData &data, int idx) { return instance->Status(data, idx); };
+  handle.Enabled = [instance](const SharedData &data, int idx) { return instance->Enabled(data, idx); };
+  handle.Draw = [instance](SharedData &data, int idx) { instance->Draw(data, idx); };
   handle.Destroy = [instance]() mutable { instance.reset(); };
 
   return handle;

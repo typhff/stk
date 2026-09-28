@@ -2,7 +2,9 @@
 
 #include "misc/fs.hpp"
 #include "nlohmann/json.hpp"
+#include "shared/Config.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
@@ -125,4 +127,34 @@ AssetAxis &asset_axis() {
     return a;
   }();
   return instance;
+}
+
+UniverseAxis universe_axis(const Config &cfg, std::size_t num_assets) {
+  assert(num_assets > 0 && "资产轴为空");
+  const AssetAxis &axis = asset_axis();
+
+  UniverseAxis uni;
+  if (cfg.universe == "all") {
+    uni.ids.resize(num_assets);
+    for (std::size_t i = 0; i < num_assets; ++i)
+      uni.ids[i] = static_cast<uint32_t>(i);
+    uni.hash = axis.hash_at(num_assets); // 同一条链的前缀值, 免重算
+    return uni;
+  }
+
+  const std::vector<std::string> codes = cfg.UniverseCodes();
+  uni.ids.reserve(codes.size());
+  for (const std::string &code : codes) {
+    const std::size_t asset_id = axis.find(code);
+    assert(asset_id < num_assets && "universe 名单代码不在 A 轴上");
+    uni.ids.push_back(static_cast<uint32_t>(asset_id));
+  }
+  std::sort(uni.ids.begin(), uni.ids.end());
+  uni.ids.erase(std::unique(uni.ids.begin(), uni.ids.end()), uni.ids.end());
+  assert(!uni.ids.empty() && "universe 为空");
+
+  uni.hash = kFnvOffset;
+  for (const uint32_t a : uni.ids)
+    uni.hash = fnv_append(uni.hash, axis.code(a));
+  return uni;
 }
