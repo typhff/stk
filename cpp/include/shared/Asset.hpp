@@ -1,46 +1,23 @@
 #pragma once
 
-#include "boost/asio/awaitable.hpp"
-#include "codec/L2_DataType.hpp"
-#include "shared/EncodeDayRecord.hpp"
+#include "misc/date.hpp"
+#include "orders/L2DataType.hpp"
+#include "orders/OrdersDay.hpp"
 
-#include <algorithm>
-#include <atomic>
-#include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
 // 前向声明
-namespace L2 {
-class BinaryDecoder_L2;
-}
-namespace GUI::Database {
-class ScanThreadPool;
+namespace misc::exec {
+class ForkJoin;
 }
 struct AssetInfo;
-
-// ============================================================================
-// 单日状态
-// ============================================================================
-
-// 一个 (资产, 日期). 只有 orders 一种产物 —— 快照不编码 (全项目无人读取,
-// 特征计算只吃 orders 并靠 LimitOrderBook 重建盘口).
-// 路径不存字段 —— 由 (date, code, exchange) 经 Utils::generate_orders_path
-// 现算. 全库五百万条 DateInfo, 每条存一份 35 字节路径就是几百 MB 堆分配.
-struct DateInfo {
-  // 两者都来自同一次 32 字节读头 (见 BinaryDecoder_L2::read_file_stats)
-  size_t order_count = 0;
-  size_t orders_file_size = 0;
-
-  uint8_t orders_encoded = 0; // 0=无二进制, 1=已编码
-
-  bool has_binaries() const {
-    return orders_encoded != 0;
-  }
-};
+struct AssetScan;
+struct Progress;
 
 // ============================================================================
 // 单资产
@@ -55,30 +32,19 @@ struct AssetItem {
   L2::ExchangeType exchange_type = L2::ExchangeType::UNKNOWN; // 由 exchange 派生
 
   // 上市区间
-  std::string start_date; // YYYYMMDD
-  std::string end_date;   // YYYYMMDD
+  misc::Ymd start_date = 0;
+  misc::Ymd end_date = 0;
 
-  // 按日状态: 按全局日期轴 (Asset::date_axis) 下标密集存储.
-  //
-  // 密集向量 = 资产数 × 日期数 × 24B ≈ 400MB, 定址 O(1). 每次扫描整体重建
-  // (轴与全部 date_info 一起), "无数据"就是零值元素 (orders_encoded == 0).
-  // 扫描之后新上市的资产 (AssetLoader 追加) 向量为空, date_at 对越界返回零值.
-  std::vector<DateInfo> date_info;
-
-  static constexpr DateInfo kEmptyDateInfo{};
-
-  // 读: 越界 (含 Asset::kNoDate) = 该日无数据
-  const DateInfo &date_at(size_t date_idx) const {
-    return date_idx < date_info.size() ? date_info[date_idx] : kEmptyDateInfo;
-  }
+  // 按日的帧不在这里, 在 Asset::catalog() (日主序, 见 orders/OrdersDay.hpp).
 
   // 构造
   AssetItem() = default;
-  AssetItem(size_t id, std::string code, std::string name, std::string exch, std::string start, std::string end);
+  AssetItem(size_t id, std::string code, std::string name, std::string exch, misc::Ymd start, misc::Ymd end);
 
-  // 这里不提供"缺失天数"一类的统计: date_info 只对有文件的日子有非零值,
-  // 拿它当全集去做减法恒得 0. 缺口的唯一真相是交易日历 —— 按天看
-  // Asset::backtest.missing_dates, 按全市场完整性看 Asset::date_stats.
+  // "000001.SZ": A 轴 / pool::Panel / 归档目录的键
+  std::string code_ex() const {
+    return asset_code + "." + exchange;
+  }
 };
 
 // ============================================================================
@@ -89,34 +55,32 @@ struct Asset {
   // ========================================
   // 核心数据
   // ========================================
+  // A 轴物化: 资产集 = 基本面 cn_stock_basic_info 的股票全量 (含已退市, 天然不含 ETF/基金 —
+  // archive 里那 ~2200 个基金目录不进 A 轴), 不由人工名单决定. items[i].asset_id == i == AssetAxis 下标.
   std::vector<AssetItem> items;
-  std::vector<std::string> all_dates; // 扫描得到的所有已知交易日
+
+  // AssetInfo::codes → AssetAxis (append-only intern, 下标逐个对上) → items (下标对齐).
+  // 前置: 基本面已就绪 (StateManager 收下 ok 的基本面交接件后调)
+  void materialize(const AssetInfo &info);
 
   // ========================================
-  // 日期轴: AssetItem::date_info 的下标空间
+  // 全库帧目录: [日][资产] 一格一个 FrameRef + 每天的编码账目
   // ========================================
-  // 有 .bin 目录的天, 升序. 每次二进制扫描与全部 date_info 一起整体重建,
-  // 中间不做增量修补 —— 一次重建是 800 次 stat + 读 .stat, 百毫秒量级,
-  // 不值得为它维护脏日/基线那套状态.
-  std::vector<std::string> date_axis;                      // idx -> "YYYYMMDD"
-  std::unordered_map<std::string, uint32_t> date_axis_idx; // date -> idx
-
-  static constexpr size_t kNoDate = SIZE_MAX;
-
-  // 查, 不存在返回 kNoDate (date_at(kNoDate) 自然给零值)
-  size_t date_idx(const std::string &date) const {
-    auto it = date_axis_idx.find(date);
-    return it != date_axis_idx.end() ? it->second : kNoDate;
-  }
+  // 由 orders 扫描整体重建 (见 orders/OrdersDay.hpp), 建好即只读, 以快照发布:
+  // 读者 catalog() 取一份, 持有期间内容不变, 与重扫描 / 重编码并发安全. 账目里有
+  // 缺口的"原因" —— 只有编码器知道, date_gaps 只知道"缺了几个", 两者在 By Date
+  // 表里按日期对齐.
+  std::shared_ptr<const OrdersCatalog> catalog() const;
+  void publish_catalog(std::shared_ptr<const OrdersCatalog> catalog);
 
   // ========================================
-  // 按日统计 (Browser 用, 加载 stock_info 后算一次)
+  // 按日统计 (Calendar 页用, 与 asset_stats 同一趟扫描产出)
   // ========================================
   struct DateStats {
-    size_t total_assets = 0;       // 当日已上市未退市的标的数
-    size_t assets_with_orders = 0; // 其中有逐笔数据的标的数
+    size_t total_assets = 0;       // 当日已上市未退市的资产数
+    size_t assets_with_orders = 0; // 其中有逐笔数据的资产数
   };
-  std::unordered_map<std::string, DateStats> date_stats; // date -> 统计 (算一次后缓存)
+  std::unordered_map<misc::Ymd, DateStats> date_stats; // date -> 统计 (算一次后缓存)
 
   // ========================================
   // 按日缺口 (Encode 页的 By Date 分析表)
@@ -125,41 +89,36 @@ struct Asset {
   // 一天缺一大片通常是那天的源出了事 (归档没下到 / 逐笔流缺片), 按资产看
   // 反而会摊成几百行各缺一天, 看不出来.
   struct DateGap {
-    size_t expected = 0;        // 当天本该有逐笔的标的数
-    size_t orders_missing = 0;  // 其中没有 .bin 的
+    size_t expected = 0;        // 当天本该有逐笔的资产数
+    size_t orders_missing = 0;  // 其中没有帧的
     size_t archive_missing = 0; // 其中归档也没有的 (归档按天存, 要么全缺要么不缺)
   };
-  std::map<std::string, DateGap> date_gaps; // date -> 缺口; 只含回测区间内的天
-
-  // 每天的编码账目, 由扫描从 orders/YYYY/MM/DD/.stat 读入 (见shared/EncodeDayRecord.hpp).
-  // 缺口的"原因"只有编码器知道, 而 date_gaps只知道"缺了几个" —— 两者在 By Date 表里按日期对齐.
-  std::unordered_map<std::string, EncodeDayRecord> day_records;
+  std::vector<DateGap> date_gaps; // 与 backtest.days 逐行对齐; 空 = 待重算
 
   // ========================================
-  // 按资产统计 (Encode 缺失表 / Table 的 Days·Orders·Orders%)
+  // 按资产统计 (Encode 缺失表 / ASSET 的 交易日·日均笔数·逐笔完整 列)
   // ========================================
-  // 全库编完之后 date_info 是满的 (资产数 × 交易日数, 五百万量级), 在 GUI
-  // 里逐帧重算这些计数会把帧时间拖到几百毫秒. 与 date_stats 同样的惰性缓存:
-  // 扫描时清空, 首次渲染时算一次.
+  // 全库编完之后帧目录是满的 (资产数 × 交易日数, 五百万量级), 在 GUI
+  // 里逐帧重算这些计数会把帧时间拖到几百毫秒. 与 date_stats 同一趟扫描算好, 随产物换进.
   //
   // 缺口口径与 date_stats 完全一致 (同一次遍历产出): 分母是"本该有逐笔"的
-  // 交易日 —— 已上市未退市, 排除北交所与当日停牌. 不能拿 date_info 当分母,
-  // 它是"有文件才插入"的稀疏表, 减出来的缺失恒为 0.
+  // 交易日 —— 已上市未退市, 排除北交所 / 当日停牌 / 墓碑. 不能拿帧目录当分母,
+  // 它只有有日文件的天, 减出来的缺失恒为 0.
   static constexpr size_t kMissingSample = 10; // 每资产留几个缺失日期给 UI
 
   struct AssetStats {
-    // 全库口径 (date_info)
+    // 全库口径 (帧目录)
     size_t total_days = 0;
     size_t total_orders = 0;
 
     // 回测区间口径
     size_t expected_days = 0;   // 本该有数据的交易日
-    size_t orders_missing = 0;  // 其中没有 .bin 的
+    size_t orders_missing = 0;  // 其中没有帧的
     size_t archive_missing = 0; // 其中归档源也没有的
 
     // 前 kMissingSample 个缺失日期; 全存的话是几百万条字符串
-    std::vector<std::string> orders_missing_sample;
-    std::vector<std::string> archive_missing_sample;
+    std::vector<misc::Ymd> orders_missing_sample;
+    std::vector<misc::Ymd> archive_missing_sample;
 
     float orders_coverage_percent() const {
       return expected_days > 0
@@ -168,52 +127,45 @@ struct Asset {
     }
   };
   std::vector<AssetStats> asset_stats; // 按 asset_id 索引; 空 = 待重算
-  uint64_t asset_stats_generation = 0; // 每次重算 +1, 驱动 GUI 表格视图失效
-
-  // 扫描进度 (GUI 轮询), 各阶段轮流用. 单位随阶段变: binary 扫描是天
-  // (一天一个线程池任务), archive 扫描是月, coverage 是交易日.
-  // 阶段开头自己置总量; 置 0 表示"这一段不值得报进度", 界面显示裸标签.
-  std::atomic<size_t> scan_days_done{0};
-  std::atomic<size_t> scan_days_total{0};
 
   // ========================================
-  // 二进制库元数据
+  // orders 库元数据
   // ========================================
-  struct {
+  struct Orders {
     bool scanned = false; // 是否已完成扫描
-    bool exists = false;  // 二进制库目录是否存在
-    std::string path;     // 二进制库根目录
+    bool exists = false;  // orders 库目录是否存在
+    std::string path;     // orders 库根目录
 
     // 日期覆盖
-    std::string min_date;        // YYYYMMDD, 已编码日期的最早
-    std::string max_date;        // YYYYMMDD, 已编码日期的最晚
-    std::set<std::string> dates; // 所有已完整编码的日期
+    misc::Ymd min_date = 0;    // 已编码日期的最早
+    misc::Ymd max_date = 0;    // 已编码日期的最晚
+    std::set<misc::Ymd> dates; // 所有已完整编码的日期
 
-    // 统计 (由 coro_compute_coverage_statistics 的逐资产遍历算出)
+    // 统计 (由 compute_coverage_statistics 的逐资产遍历算出)
     size_t encoded_assets = 0; // 至少有一天有编码数据的资产数
 
     // 全库统计
     size_t total_orders = 0;    // 全库逐笔条数
-    float orders_size_gb = 0.0; // 全库 .bin 体积
+    float orders_size_gb = 0.0; // 全库帧体积
 
     // 回测区间统计 (仅回测期内)
     size_t backtest_orders = 0;          // 回测区间内逐笔条数
-    float backtest_orders_size_gb = 0.0; // 回测区间内 .bin 体积
+    float backtest_orders_size_gb = 0.0; // 回测区间内帧体积
     size_t backtest_order_days = 0;      // 回测区间内有逐笔的 (资产, 日期) 对数
-  } binary;
+  } orders;
 
   // ========================================
   // 归档库元数据
   // ========================================
-  struct {
+  struct Archive {
     bool scanned = false; // 是否已完成扫描
     bool exists = false;  // 归档目录是否存在
     std::string path;     // 归档根目录
 
     // 日期覆盖
-    std::string min_date;        // YYYYMMDD, 归档日期的最早
-    std::string max_date;        // YYYYMMDD, 归档日期的最晚
-    std::set<std::string> dates; // 所有可用归档日期
+    misc::Ymd min_date = 0;    // 归档日期的最早
+    misc::Ymd max_date = 0;    // 归档日期的最晚
+    std::set<misc::Ymd> dates; // 所有可用归档日期
 
     // 统计 (由文件扫描算出)
     size_t total_files = 0;    // 归档文件总数
@@ -221,130 +173,82 @@ struct Asset {
   } archive;
 
   // ========================================
-  // 回测覆盖 (按需计算)
+  // 回测日历 (覆盖分析产出): 交易日历 ∩ [start, end], 一天一行
   // ========================================
-  struct {
-    std::string start; // 回测起始日 (来自配置)
-    std::string end;   // 回测结束日 (来自配置)
+  // 编码 / 覆盖判定共用的唯一日期轴; Lob 库日期轴是它截到末个已编码日、且止于首个待编码日之前的前缀. 两源有无按行对齐,
+  // 待编码 / raw 缺口都是行上的谓词, 不另存集合.
+  struct BacktestDay {
+    misc::Ymd date = 0;
+    bool orders = false;  // 日文件里至少一帧
+    bool archive = false; // 归档有这天
 
-    // 基准: 回测区间内应有的交易日 (归档存在时取归档, 否则取二进制库)
-    std::set<std::string> required_dates;
+    bool pending() const { return !orders && archive; }
+    bool gap() const { return !orders && !archive; }
+  };
+  struct Backtest {
+    misc::Ymd start = 0;           // 起始日 (Config::start_date)
+    misc::Ymd end = 0;             // 末个 L2 日 (orders / archive 任一有的最晚日)
+    std::vector<BacktestDay> days; // 升序
 
-    // 二进制库覆盖情况
-    std::set<std::string> covered_dates; // 已编码
-    std::set<std::string> missing_dates; // 缺失
-
-    // 缺失日对应的归档可用性
-    std::set<std::string> can_encode;    // 归档有, 可直接编码
-    std::set<std::string> need_download; // 归档也没有, 需下载
+    template <typename Pred>
+    size_t count(Pred pred) const {
+      size_t n = 0;
+      for (const BacktestDay &day : days)
+        n += pred(day) ? 1 : 0;
+      return n;
+    }
   } backtest;
 
+  // 回测日历的日期列: 编码 producer 的日期轴
+  std::vector<misc::Ymd> backtest_dates() const;
+
   // ========================================
-  // 方法
+  // 扫描 (Scan worker 线程, 同步): 一趟扫完就把三个页面要的数据全部备齐 (覆盖判定 /
+  // 每资产条数体积 / 完整性), 之后 Encode、ASSET、Calendar 直接读缓存, 不各自重算.
+  // 四步同一形状: 只读本对象 (items / 上次扫描的两源缓存) + 只写 AssetScan, 批内并行走 ex.tasks,
+  // 进度 begin(阶段, 总量) / publish(1). 产物由 GUI 帧首 adopt 整体换进 —— 中途页面看到的是上次扫描的完整结果.
   // ========================================
-  // 扫描 (协程异步): 一趟扫完就把三个页面要的数据全部备齐 (覆盖判定 /
-  // 每资产条数体积 / 完整性), 之后 Encode、Table、Browser 直接读缓存,
-  // 不各自重算.
-  boost::asio::awaitable<void> coro_scan_binary_database(
-      boost::asio::io_context &io,
-      const std::string &orders_dir,
-      std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
+  void scan_orders(AssetScan &out, misc::exec::ForkJoin &ex, Progress &p) const;
+  static void scan_archive(AssetScan &out, const std::string &archive_dir, const std::string &archive_extension,
+                           misc::exec::ForkJoin &ex, Progress &p);
 
-  boost::asio::awaitable<void> coro_scan_archive_database(
-      boost::asio::io_context &io,
-      const std::string &archive_dir,
-      const std::string &archive_extension,
-      std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
+  // 覆盖分析: 建回测日历 —— 行 = 基本面交易日历 (asset_info.days) ∩ [start, 末个 L2 日], 每行标两源有无 (out 的两源缓存).
+  // 几百个日期, 单线程. 区间内的条数/体积 (要遍历帧目录) 归 compute_coverage_statistics 那趟一起算.
+  static void compute_backtest_coverage(AssetScan &out, misc::Ymd start, const AssetInfo &asset_info);
 
-  // 覆盖分析 (扫描完成或配置变更后调用): 回测区间内哪些交易日有/缺/可编/
-  // 需下载. required_dates 的基准 = 基本面交易日历 (assetinfo.stock_days).
-  // 纯集合运算, 几百个日期, 同步跑完. 区间内的条数/体积 (要遍历 date_info)
-  // 归 coro_compute_coverage_statistics 那趟一起算.
-  void compute_backtest_coverage(const std::string &start, const std::string &end,
-                                 const AssetInfo &assetinfo);
-
-  // 用 AssetInfo 同步 AssetItem 字段 (AssetInfo 更新后调用)
-  template <typename StockInfoMap>
-  void sync_from_asset_info(const StockInfoMap &stock_info) {
-    for (auto &asset : items) {
-      // 拼 stock key: "exchange.code" (exchange 小写)
-      std::string exchange_lower = asset.exchange;
-      std::transform(exchange_lower.begin(), exchange_lower.end(), exchange_lower.begin(), ::tolower);
-      std::string stock_key = exchange_lower + "." + asset.asset_code;
-
-      // 查 stock info
-      auto info_it = stock_info.find(stock_key);
-      if (info_it != stock_info.end()) {
-        const auto &info = info_it->second;
-
-        // 更新 name
-        asset.asset_name = info.name;
-
-        // 更新 start_date (ipoDate: YYYY-MM-DD -> YYYYMMDD)
-        if (!info.ipoDate.empty()) {
-          std::string ipo_date = info.ipoDate;
-          ipo_date.erase(std::remove(ipo_date.begin(), ipo_date.end(), '-'), ipo_date.end());
-          asset.start_date = ipo_date;
-        }
-
-        // 更新 end_date (outDate: YYYY-MM-DD -> YYYYMMDD)
-        if (!info.outDate.empty()) {
-          std::string out_date = info.outDate;
-          out_date.erase(std::remove(out_date.begin(), out_date.end(), '-'), out_date.end());
-          asset.end_date = out_date;
-        } else {
-          asset.end_date = "20991231"; // 未退市
-        }
-      }
-    }
-  }
-
-  // 按日统计 (Browser 完整性 / Table 的 Orders% / Encode 的缺失表,
+  // 按日统计 (Calendar 完整性 / ASSET 的逐笔完整列 / Encode 的缺失表,
   // 同一份统计一次算完)
   //
-  // 分母 = 当日"本该有逐笔"的标的: 已上市未退市, 且排除
+  // 分母 = 当日"本该有逐笔"的资产: 已上市未退市, 且排除
   //   - 北交所 (L2 archive 从不覆盖 .BJ)
   //   - 当日全天停牌 (suspended, 无逐笔可编码)
-  // 这两项不剔掉的话全市场完整性会被压到 ~94%, 掩盖真实缺口.
+  //   - 墓碑 (编码器判定当天源数据为空, 帧目录格子三态之一)
+  // 前两项不剔掉的话全市场完整性会被压到 ~94%, 掩盖真实缺口; 剔掉墓碑后缺失
+  // 只剩重跑增量能补回来的那部分.
   //
-  // 全库 date_info 只在这里遍历一趟 (按资产段并行): 每资产 total_days /
+  // 全库帧目录只在这里遍历一趟 (按天段并行): 每资产 total_days /
   // total_orders, 全库与回测区间的条数/体积, encoded_assets.
   //
-  // 交易日 × 资产的双重遍历 (885 × 5800 量级) 切成连续的交易日段扔进线程池,
-  // 每段各自累加, 结束后按段的先后顺序合并 (缺失日期样本要保持时间序);
-  // GUI 线程只轮询等待. 结果先算在局部, 算完一次性换进来 —— 中途打开页面
-  // 看到的是"上一版或没有", 不会是半成品.
-  boost::asio::awaitable<void> coro_compute_coverage_statistics(
-      boost::asio::io_context &io,
-      const AssetInfo &assetinfo,
-      std::shared_ptr<GUI::Database::ScanThreadPool> thread_pool);
+  // 交易日 × 资产的双重遍历 (885 × 5800 量级) 切成连续的交易日段 (一段一个 task),
+  // 每段各自累加, 结束后按段的先后顺序合并 (缺失日期样本要保持时间序).
+  void compute_coverage_statistics(AssetScan &out, const AssetInfo &asset_info, misc::exec::ForkJoin &ex, Progress &p) const;
+
+  // GUI 线程: 一趟扫描的产物整体换进 (帧目录随之发布)
+  void adopt(AssetScan &&scan);
+  uint64_t generation = 0; // 数据代: 每次 adopt +1 (同步 / 编码都以扫描换进收尾), 驱动 GUI 视图失效
+
+private:
+  mutable std::mutex catalog_mutex_;
+  std::shared_ptr<const OrdersCatalog> catalog_ = std::make_shared<const OrdersCatalog>();
 };
 
-// ============================================================================
-// 工具函数
-// ============================================================================
-
-namespace Utils {
-// orders/2023/01/03/000023.SZ.bin
-//
-// 一个 (资产, 日期) 就一个文件, 所以没有"每资产目录"这一层. 文件名里也不带
-// 条数 —— 条数由文件头的 original_size 精确推出 (见 BinaryDecoder_L2), 写在
-// 名字里纯属冗余, 还会让"这天编过了吗"退化成通配符匹配而不是一次 exists.
-
-inline std::string generate_archive_path(const std::string &base_dir, const std::string &date_str, const std::string &extension) {
-  return base_dir + "/" + date_str.substr(0, 4) + "/" + date_str.substr(0, 6) + "/" + date_str + extension;
-}
-
-// orders/YYYY/MM/DD
-inline std::string generate_date_dir(const std::string &orders_dir, const std::string &date_str) {
-  return orders_dir + "/" + date_str.substr(0, 4) + "/" + date_str.substr(4, 2) + "/" + date_str.substr(6, 2);
-}
-
-// orders/YYYY/MM/DD/<CODE>.<EX>.bin
-inline std::string generate_orders_path(const std::string &orders_dir, const std::string &date_str,
-                                        const std::string &asset_code, const std::string &exchange,
-                                        const std::string &binary_extension) {
-  return generate_date_dir(orders_dir, date_str) + "/" + asset_code + "." + exchange + binary_extension;
-}
-
-} // namespace Utils
+// 一趟扫描的全部产物 = Asset 里扫描负责的那几块 + 帧目录快照 (Scan worker 私有算出, Asset::adopt 换进)
+struct AssetScan {
+  Asset::Orders orders;
+  Asset::Archive archive;
+  Asset::Backtest backtest;
+  std::shared_ptr<const OrdersCatalog> catalog = std::make_shared<const OrdersCatalog>();
+  std::unordered_map<misc::Ymd, Asset::DateStats> date_stats;
+  std::vector<Asset::DateGap> date_gaps;
+  std::vector<Asset::AssetStats> asset_stats;
+};

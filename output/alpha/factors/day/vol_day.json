@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "日波动率",
+ "expr": "CsRank(TsNeg(TsStdRoll(TsLogRatio(bar.1d.close_day, bar.1d.pre_close), d)))",
+ "note": "日收益波动大者弱：高波彩票被高估，赚低波溢价"
+}

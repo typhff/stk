@@ -1,29 +1,31 @@
 #include "gui/task_settings/TaskSettings.hpp"
+#include "api/bigquant/client.hpp"
+#include "api/kdl/client.hpp"
+#include "api/tushare/client.hpp"
+#include "disk/Disk.hpp"
+#include "fundamental/Spec.hpp"
 #include "gui/Tasks.hpp"
 #include "imgui.h"
 #include "misc/cross_platform.hpp"
 #include "shared/SharedData.hpp"
 #include <algorithm>
+#include <cassert>
 #include <charconv>
-#include <chrono>
 #include <ctime>
 #include <filesystem>
 #include <iostream>
 #include <ranges>
 #include <string_view>
-#include <vector>
 
 namespace GUI::Tasks {
 namespace {
 
-// Get current working directory
-static std::string GetCWD() {
-  return std::filesystem::current_path().string();
-}
-
 // Settings task - config management with auto-sync
 class SettingsTask {
 private:
+  // 数值配置上次合法值: 失焦校验越界时回退用 (避免越界值进 cfg/落盘)
+  double last_commission = 0, last_stamp = 0, last_transfer = 0, last_top = 0;
+
   // Date picker state
   struct DatePickerState {
     int year = 2025;
@@ -32,7 +34,13 @@ private:
     bool is_open = false;
   };
   DatePickerState start_picker;
-  DatePickerState end_picker;
+
+  // 比率按 "万 X" 显示 / 输入 (万 1 = 0.0001), 存储仍是比率
+  static void InputWan(const char *id, double &ratio) {
+    double wan = ratio * 1e4;
+    if (ImGui::InputDouble(id, &wan, 0.0, 0.0, "%.2f"))
+      ratio = wan / 1e4;
+  }
 
   // Helper: Draw date picker
   bool DrawDatePicker(const char *label, const char *popup_id, char *date_buf, size_t buf_size, DatePickerState &state) {
@@ -40,7 +48,8 @@ private:
 
     // Input field with button
     ImGui::PushItemWidth(-100);
-    if (ImGui::InputText(label, date_buf, buf_size, ImGuiInputTextFlags_CharsDecimal)) {
+    ImGui::InputText(label, date_buf, buf_size, ImGuiInputTextFlags_CharsDecimal);
+    if (ImGui::IsItemDeactivatedAfterEdit()) {
       changed = true;
     }
     ImGui::PopItemWidth();
@@ -182,7 +191,7 @@ private:
   }
 
   void EnsureConfigReady(SharedData &data) {
-    auto &ts = data.taskstate.settings;
+    auto &ts = data.task_state.settings;
     if (ts.initialized) {
       return;
     }
@@ -191,11 +200,15 @@ private:
     };
     data.config.Initialize();
     ts.initialized = true;
+    last_commission = data.config.fee.commission;
+    last_stamp = data.config.fee.stamp;
+    last_transfer = data.config.fee.transfer;
+    last_top = data.config.cost.top;
   }
 
   // 每帧维护 (无论选中): 状态标签 + 自动落盘 —— 切走 Settings 后 dirty 配置照样落盘
   void MaintainAutoSync(SharedData &data) {
-    auto &ts = data.taskstate.settings;
+    auto &ts = data.task_state.settings;
     Config &cfg = data.config;
 
     if (!ts.initialized) {
@@ -203,24 +216,14 @@ private:
       return;
     }
 
-    if (cfg.dirty) {
-      auto now = std::chrono::steady_clock::now();
-      auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - cfg.last_modified);
-      if (elapsed.count() >= 150 && elapsed.count() < 250) {
-        ts.status = TaskState::Settings::Status::Writing;
-      } else {
-        ts.status = TaskState::Settings::Status::Syncing;
-      }
-    } else {
-      ts.status = TaskState::Settings::Status::Synced;
-    }
+    ts.status = cfg.dirty ? TaskState::Settings::Status::Syncing : TaskState::Settings::Status::Synced;
 
     cfg.AutoSync();
   }
 
   bool DrawPeriodSection(Config &cfg) {
     bool changed = false;
-    if (ImGui::CollapsingHeader("回测/分析周期: YYYY-MM-DD", ImGuiTreeNodeFlags_DefaultOpen)) {
+    if (ImGui::CollapsingHeader("回测日历起点 / 联网同步", ImGuiTreeNodeFlags_DefaultOpen)) {
       if (ImGui::BeginTable("period_table", 2,
                             ImGuiTableFlags_SizingFixedFit | ImGuiTableFlags_Resizable |
                                 ImGuiTableFlags_NoSavedSettings)) {
@@ -232,79 +235,135 @@ private:
         ImGui::AlignTextToFramePadding();
         ImGui::Text("开始日期");
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("回测/分析开始日期 (YYYY-MM-DD)");
+          ImGui::SetTooltip("回测日历 (L2 编码 / Lob 库) 起始日 (YYYY-MM-DD).\n"
+                            "末日由数据定: 编码到末个 L2 日, Lob 库到首个待编码日之前, all 库到分钟线与基本面都齐的末日.");
         }
         ImGui::TableNextColumn();
         if (DrawDatePicker("##start", "start_date_picker", cfg.start_date_buf, sizeof(cfg.start_date_buf), start_picker)) {
-          cfg.start_date = cfg.start_date_buf;
+          cfg.start_date = misc::parse_ymd(cfg.start_date_buf);
+          assert(cfg.start_date);
           changed = true;
         }
 
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("结束日期");
+        ImGui::Text("同步基本面");
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("回测/分析结束日期 (YYYY-MM-DD)");
+          ImGui::SetTooltip("启动 / Update 时是否联网同步 BigQuant 日频表 + Tushare 基本面 parquet.\n"
+                            "关闭 = 不拉基本面 (零配额); 本地 parquet 照常消费.");
         }
         ImGui::TableNextColumn();
-        if (DrawDatePicker("##end", "end_date_picker", cfg.end_date_buf, sizeof(cfg.end_date_buf), end_picker)) {
-          cfg.end_date = cfg.end_date_buf;
+        if (ImGui::Checkbox("##sync_fundamental", &cfg.sync_fundamental)) {
           changed = true;
         }
 
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("Universe");
+        ImGui::Text("同步分钟线");
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("特征计算 universe: all = 全 A 轴; 其他 = <Config Dir>/universe/<name>.json\n"
-                            "名单为 [\"600000.SH\", ...]; 轴外资产列留零 (A 维/文件指纹仍是全轴).\n"
-                            "只约束 Compute, encode 始终全市场.");
+          ImGui::SetTooltip("基本面之后是否联网补齐 BigQuant 分钟线 bar1m (一日一条查询, 1 cell / ~100MB).\n"
+                            "两项全关 = 只本地构建 AssetInfo (零网络), Audit 不可用.");
         }
         ImGui::TableNextColumn();
-        ImGui::SetNextItemWidth(-1);
-        // 下拉: "all" + <config_dir>/universe/*.json 的文件名 (去 .json). 只在展开
-        // 那一帧扫目录 —— 新建名单文件后重新展开即可见, 不用重启.
-        if (ImGui::BeginCombo("##universe", cfg.universe.c_str())) {
-          std::vector<std::string> names{"all"};
-          const std::filesystem::path dir = std::filesystem::path(cfg.config_dir) / "universe";
-          if (std::filesystem::is_directory(dir)) {
-            for (const auto &entry : std::filesystem::directory_iterator(dir)) {
-              if (entry.is_regular_file() && entry.path().extension() == ".json")
-                names.push_back(entry.path().stem().string());
-            }
-            std::sort(names.begin() + 1, names.end());
+        if (ImGui::Checkbox("##sync_bar1m", &cfg.sync_bar1m)) {
+          changed = true;
+        }
+
+        // 税佣 (比率; 标签是毛收益, 这里只供消费端事后扣)
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("佣金 (双边)");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("单位万 (万 1 = 0.0001); 买卖各扣一次. 标签 (LabelBar) 不含税佣, Inspect 图 1 事后扣");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(120);
+        InputWan("万##commission", cfg.fee.commission);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+          if (cfg.fee.commission >= 0.0 && cfg.fee.commission < 0.01) {
+            last_commission = cfg.fee.commission;
+            changed = true;
+          } else {
+            std::cout << "警告: 佣金越界 (须在 [万 0, 万 100)), 保留旧值" << std::endl;
+            cfg.fee.commission = last_commission;
           }
-          // 当前值对应的文件已被删: 仍列出, 让用户看得见并能换掉
-          if (std::find(names.begin(), names.end(), cfg.universe) == names.end())
-            names.push_back(cfg.universe + " (missing)");
+        }
 
-          for (const std::string &name : names) {
-            const bool selected = (name == cfg.universe);
-            if (ImGui::Selectable(name.c_str(), selected) && !selected && !name.ends_with(" (missing)")) {
-              cfg.universe = name;
-              snprintf(cfg.universe_buf, sizeof(cfg.universe_buf), "%s", name.c_str());
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("印花税 (卖出)");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("单位万 (现行万 5); 只卖出单边. 不分日期, 统一按现行标准");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(120);
+        InputWan("万##stamp", cfg.fee.stamp);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+          if (cfg.fee.stamp >= 0.0 && cfg.fee.stamp < 0.01) {
+            last_stamp = cfg.fee.stamp;
+            changed = true;
+          } else {
+            std::cout << "警告: 印花税越界 (须在 [万 0, 万 100)), 保留旧值" << std::endl;
+            cfg.fee.stamp = last_stamp;
+          }
+        }
+
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("过户费 (双边)");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("单位万 (现行万 0.1); 买卖各扣一次");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(120);
+        InputWan("万##transfer", cfg.fee.transfer);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+          if (cfg.fee.transfer >= 0.0 && cfg.fee.transfer < 0.01) {
+            last_transfer = cfg.fee.transfer;
+            changed = true;
+          } else {
+            std::cout << "警告: 过户费越界 (须在 [万 0, 万 100)), 保留旧值" << std::endl;
+            cfg.fee.transfer = last_transfer;
+          }
+        }
+
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("冲击封顶");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("单位万 (1%% = 万 100). 成本模型的买 / 卖冲击进账时逐格按此封顶: 深度吃穿 / 涨跌停附近的格可达百分之几,\n"
+                            "会把净线整体砸穿 (过罚); 封顶后最多扣这么多. 两侧同封; 封跌停卖不出的量按它扣. Run / Inspect / 组合下次计算生效");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(120);
+        InputWan("万##cost_top", cfg.cost.top);
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+          if (cfg.cost.top > 0.0 && cfg.cost.top <= 0.2) {
+            last_top = cfg.cost.top;
+            changed = true;
+          } else {
+            std::cout << "警告: 冲击封顶越界 (须在 (万 0, 万 2000]), 保留旧值" << std::endl;
+            cfg.cost.top = last_top;
+          }
+        }
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("成本金额段");
+        if (ImGui::IsItemHovered())
+          ImGui::SetTooltip("每笔吃单金额: 冲击 = 成本模型 (Alpha → Cost) 在价点吃这么多的两侧冲击 (各层取行末分钟, 撮合价取最近的连续竞价分钟, 日层 = 尾盘).\n"
+                            "Run / Inspect / 组合 / 篮子 / Agent 同一段, 下次计算生效");
+        ImGui::TableNextColumn();
+        ImGui::SetNextItemWidth(120);
+        if (ImGui::BeginCombo("##cost_amt", amt_name(cfg.cost.amt).c_str())) {
+          for (int a = 0; a < kAmtCount; ++a)
+            if (ImGui::Selectable(amt_name(static_cast<AmtId>(a)).c_str(), cfg.cost.amt == a) && cfg.cost.amt != a) {
+              cfg.cost.amt = static_cast<AmtId>(a);
               changed = true;
             }
-            if (selected)
-              ImGui::SetItemDefaultFocus();
-          }
           ImGui::EndCombo();
-        }
-
-        ImGui::TableNextRow();
-        ImGui::TableNextColumn();
-        ImGui::AlignTextToFramePadding();
-        ImGui::Text("基本面联网同步");
-        if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("启动时是否联网同步 BigQuant/Tushare 基本面 parquet.\n"
-                            "关闭 = 只本地构建 AssetInfo (零网络, 绕过配额/离线); "
-                            "本地 parquet 照常消费.");
-        }
-        ImGui::TableNextColumn();
-        if (ImGui::Checkbox("##network_sync", &cfg.network_sync)) {
-          changed = true;
         }
 
         ImGui::EndTable();
@@ -325,17 +384,17 @@ private:
         ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthFixed, 150);
         ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch);
 
-        static std::string cwd = GetCWD();
+        static const std::string repo = disk::root().string();
         ImGui::TableNextRow();
         ImGui::TableNextColumn();
         ImGui::AlignTextToFramePadding();
-        ImGui::Text("Working Directory");
+        ImGui::Text("Repository");
         if (ImGui::IsItemHovered()) {
-          ImGui::SetTooltip("当前工作目录 (相对路径基准)");
+          ImGui::SetTooltip("仓库根: 其下 output/ 的布局固定 (disk/Disk.hpp), 换盘用符号链接");
         }
         ImGui::TableNextColumn();
         ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.6f, 0.8f, 1.0f, 1.0f));
-        ImGui::TextWrapped("%s", cwd.c_str());
+        ImGui::TextWrapped("%s", repo.c_str());
         ImGui::PopStyleColor();
 
         auto draw_path_row = [&](const char *label, const char *tooltip, const char *input_id, char *buffer, size_t size, std::string &target) {
@@ -348,7 +407,8 @@ private:
           }
           ImGui::TableNextColumn();
           ImGui::SetNextItemWidth(-1);
-          if (ImGui::InputText(input_id, buffer, size)) {
+          ImGui::InputText(input_id, buffer, size);
+          if (ImGui::IsItemDeactivatedAfterEdit()) {
             target = buffer;
             changed = true;
           }
@@ -360,36 +420,6 @@ private:
                       cfg.archive_dir_buf,
                       sizeof(cfg.archive_dir_buf),
                       cfg.archive_dir);
-        draw_path_row("Orders Dir",
-                      "L2逐笔二进制目录: YYYY/MM/DD/ASSET_CODE.SH|SZ.bin (委托+成交合并, 快照不落盘)",
-                      "##orders_dir",
-                      cfg.orders_dir_buf,
-                      sizeof(cfg.orders_dir_buf),
-                      cfg.orders_dir);
-        draw_path_row("Feature Dir",
-                      "特征张量库目录: YYYY/MM/DD/",
-                      "##feature_dir",
-                      cfg.feature_dir_buf,
-                      sizeof(cfg.feature_dir_buf),
-                      cfg.feature_dir);
-        draw_path_row("Factor Dir",
-                      "因子库目录: YYYY/MM/DD/",
-                      "##factor_dir",
-                      cfg.factor_dir_buf,
-                      sizeof(cfg.factor_dir_buf),
-                      cfg.factor_dir);
-        draw_path_row("Log Dir",
-                      "日志目录",
-                      "##log_dir",
-                      cfg.log_dir_buf,
-                      sizeof(cfg.log_dir_buf),
-                      cfg.log_dir);
-        draw_path_row("Config Dir",
-                      "配置目录",
-                      "##config_dir",
-                      cfg.config_dir_buf,
-                      sizeof(cfg.config_dir_buf),
-                      cfg.config_dir);
 
         ImGui::EndTable();
       }
@@ -416,7 +446,8 @@ private:
           }
           ImGui::TableNextColumn();
           ImGui::SetNextItemWidth(-1);
-          if (ImGui::InputText(input_id, buffer, size)) {
+          ImGui::InputText(input_id, buffer, size);
+          if (ImGui::IsItemDeactivatedAfterEdit()) {
             target = buffer;
             changed = true;
           }
@@ -431,14 +462,14 @@ private:
         draw_csv_row("Market Trade CSV",
                      "逐笔成交(trade)文件名",
                      "##csv_trade",
-                     cfg.csv_tick_trade_buf,
-                     sizeof(cfg.csv_tick_trade_buf),
+                     cfg.csv_market_trade_buf,
+                     sizeof(cfg.csv_market_trade_buf),
                      cfg.csv_market_trade);
         draw_csv_row("Market Order CSV",
                      "逐笔委托(order)文件名",
                      "##csv_order",
-                     cfg.csv_tick_order_buf,
-                     sizeof(cfg.csv_tick_order_buf),
+                     cfg.csv_market_order_buf,
+                     sizeof(cfg.csv_market_order_buf),
                      cfg.csv_market_order);
 
         ImGui::EndTable();
@@ -449,7 +480,7 @@ private:
 
   // 只读一行: 与 draw_xxx_row 同构 (Label/Tooltip/Value 三段), 只是 Value 用
   // TextDisabled 而不是 InputText —— 这些是编译期常量 (namespace config, 不
-  // 进 config.json), 标灰即表明"能看不能改".
+  // 进 settings.json), 标灰即表明"能看不能改".
   static void draw_readonly_row(const char *label, const char *tooltip, const std::string &value) {
     ImGui::TableNextRow();
     ImGui::TableNextColumn();
@@ -465,8 +496,8 @@ private:
   bool DrawDatabaseSection(Config &cfg) {
     bool changed = false;
     if (ImGui::CollapsingHeader("数据库配置", ImGuiTreeNodeFlags_DefaultOpen)) {
-      ImGui::TextWrapped("encode 始终全市场日频, A 轴来自基本面股票全量 (注册表 output/fundamental/asset_axis.json);"
-                         " 特征计算的 universe 子集见上方回测周期栏.");
+      ImGui::TextWrapped("encode 始终全市场日频, A 轴来自基本面股票全量 (注册表 output/data/fundamental/asset_axis.json);"
+                         " 特征库在 Beta → Compute (all.bar) 与 Alpha → Compute (all.lob / 各池) 页计算.");
       ImGui::Spacing();
 
       auto readonly_table = [](const char *table_id, auto draw_rows) {
@@ -483,30 +514,36 @@ private:
       // 数据源凭据 (与官方 CLI / 控制台 token 同源, 永不回传)
       ImGui::SeparatorText("数据源凭据");
       readonly_table("db_credential_table", [] {
-        draw_readonly_row("BigQuant AK", "Flight Basic Token 用户名", config::BIGQUANT_AK);
-        draw_readonly_row("BigQuant SK", "Flight Basic Token 密码 (永不回传)", config::BIGQUANT_SK);
-        draw_readonly_row("Tushare Token", "Tushare pro token (*_vip 接口需 5000+ 积分)", config::TUSHARE_TOKEN);
+        draw_readonly_row("BigQuant AK", "Flight Basic Token 用户名", bigquant::kAk);
+        draw_readonly_row("BigQuant SK", "Flight Basic Token 密码 (永不回传)", bigquant::kSk);
+        draw_readonly_row("Tushare Token", "Tushare pro token (*_vip 接口需 5000+ 积分)", tushare::kToken);
+        draw_readonly_row("快代理 SecretId", "私密代理订单 API 密钥 (提 IP)", kdl::kSecretId);
+        draw_readonly_row("快代理 SecretKey", "订单开着密钥明文验证: 即签名 (永不回传)", kdl::kSecretKey);
+        draw_readonly_row("快代理 User", "代理鉴权用户名 (经代理的请求带 Proxy-Authorization)", kdl::kUser);
+        draw_readonly_row("快代理 Pass", "代理鉴权密码", kdl::kPass);
       });
 
       // 数据源端点 (host / port / 超时 / 重试)
       ImGui::SeparatorText("数据源端点");
       readonly_table("db_endpoint_table", [] {
-        draw_readonly_row("BigQuant Flight URI", "数据面: 明文 gRPC + Arrow IPC RecordBatch, 零拷贝", config::BIGQUANT_FLIGHT_URI);
-        draw_readonly_row("gRPC Max Metadata", "SDK 默认 8KB 会被 JWT 撑爆 [bytes]", std::to_string(config::BIGQUANT_FLIGHT_GRPC_MAX_METADATA_SIZE));
-        draw_readonly_row("Tushare Host", "明文 JSON POST, 三张事件表", config::TUSHARE_HTTP_HOST);
-        draw_readonly_row("Tushare Port", "走 80, 省掉 SSL 依赖", config::TUSHARE_HTTP_PORT);
+        draw_readonly_row("BigQuant Host", "数据面: 明文 gRPC + Arrow IPC RecordBatch, 零拷贝", bigquant::kHost);
+        draw_readonly_row("BigQuant Port", "Arrow Flight (grpc+tcp)", std::to_string(bigquant::kPort));
+        draw_readonly_row("gRPC Max Metadata", "SDK 默认 8KB 会被 JWT 撑爆 [bytes]", std::to_string(bigquant::kGrpcMaxMetadataSize));
+        draw_readonly_row("Tushare Host", "明文 JSON POST, 三张事件表", tushare::kHost);
+        draw_readonly_row("Tushare Port", "走 80, 省掉 SSL 依赖", std::to_string(tushare::kPort));
+        draw_readonly_row("快代理 Host", "私密代理 API (https; 新浪盘口快照的代理 IP 池由此提取, 运行态 output/data/quote/ip_pool.json)", kdl::kHost);
       });
 
-      // 抓取流水线 (落地 output/fundamental/YYYY-MM/*.parquet)
-      ImGui::SeparatorText("抓取流水线");
-      readonly_table("db_pipeline_table", [] {
-        draw_readonly_row("Pipeline Start", "数据同步起点, 与回测窗口语义不同, 不随其收窄", config::PIPELINE_START_DATE);
-        draw_readonly_row("Lookback Days", "月末仍在窗口内视为开放月 (兜服务端回填修订)", std::to_string(config::PIPELINE_LOOKBACK_DAYS));
-        draw_readonly_row("Dedup Window", "parquet mtime 距今 < 该值则本表跳过 [s]", std::to_string(config::PIPELINE_DEDUP_WINDOW_SECONDS));
+      // 同步参数 (落地 output/data/fundamental/YYYY-MM/*.parquet)
+      ImGui::SeparatorText("同步参数");
+      readonly_table("db_sync_table", [] {
+        draw_readonly_row("Sync Start", "数据同步起点, 与回测窗口语义不同, 不随其收窄", misc::dash(fundamental::kSyncStart));
+        draw_readonly_row("Lookback Days", "月末仍在窗口内视为开放月 (兜服务端回填修订)", std::to_string(fundamental::kLookbackDays));
+        draw_readonly_row("Dedup Window", "parquet mtime 距今 < 该值则本表跳过 [s]", std::to_string(fundamental::kDedupSeconds));
       });
 
       ImGui::Spacing();
-      ImGui::TextDisabled("以上均为编译期常量 (shared/Config.hpp namespace config), 不进 config.json");
+      ImGui::TextDisabled("以上均为编译期常量 (各数据源 client / fundamental/Spec.hpp), 不进 settings.json");
     }
     return changed;
   }
@@ -545,13 +582,11 @@ public:
 
   // 任务行状态标签 (子行无)
   TaskStatus Status(const SharedData &data, int /*idx*/) const {
-    switch (data.taskstate.settings.status) {
+    switch (data.task_state.settings.status) {
     case TaskState::Settings::Status::Initializing:
       return {TaskStatus::Kind::Muted, "initializing"};
     case TaskState::Settings::Status::Syncing:
       return {TaskStatus::Kind::Busy, "syncing"};
-    case TaskState::Settings::Status::Writing:
-      return {TaskStatus::Kind::Warn, "writing"};
     case TaskState::Settings::Status::Synced:
       return {TaskStatus::Kind::Ready, "done"};
     case TaskState::Settings::Status::None:

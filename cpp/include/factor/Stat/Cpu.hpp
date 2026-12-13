@@ -1,239 +1,161 @@
 #pragma once
 
 // =============================================================================
-// Stat 评估算子的 CPU 后端 (factor::cpu::stat; 语义契约见 factor/Stat/Contract.hpp)
+// Stat 评估算子的 CPU 后端 (factor::cpu::stat; 语义契约见 factor/Stat/Contract.hpp, 行核见 Stat/Host.hpp)
 // =============================================================================
-//   定位: 挖掘无 GPU 时的评估路径, 与 GPU 后端对拍 (无 golden, 两边必须 match). 独立实现, 不 include Gpu.cuh.
-//
-//   【并行】行 (时刻) 之间完全独立 → 按 t 切块给 threads 个线程 (threads = 1 即单线程内联).
-//   两个阶段各自并行, 阶段间 join 一次: 阶段 2 的 rank-AC 要读 t−h 行的 rank, 可能落在别的线程的块里.
-//     阶段 1  每行: CS 有效 x → 保序键 → 3 趟 11 位 LSD 基数排序 (A ≤ 5120, 键 32 位) → 走一遍等值段给 r16 → ws[T][A]
-//                   TS 有效 x (分位) → r16_quant 直接量化 → ws[T][A]
-//     阶段 2  每 (t, h): 一遍 A 轴累加 (整数五和 / 标签浮点和 / 分组和), 全 branchless select, 自动向量化; 收尾 finish_row (按 Frame)
-//   每线程一份排序暂存 (2 × A × 8B + 2048 计数), 跨行复用, 不逐行分配.
-//
-//   【标签】fp16 位 → float 用 _Float16 (clang, -march=native 有 F16C), 精确转换, 与 GPU __half2float 逐位一致.
+//   定位: 无 GPU 时的评估路径, 与 GPU 后端对拍 (无 golden, 两边必须 match). 不 include Gpu.cuh.
+//   【分层】算子 = 行核 (Host.hpp) + 流程 (本文件), 无线程 / 无分配 / 无所有权; 谁出线程由 Exec 定 (misc/exec.hpp).
+//   与 Stat/Gpu.cuh 同名同参序 (契约【视图】Plane / Batch / Mode / Labels / Span; 出口逐日 Sum[H][D]):
+//     rank_x_rows / rank_y_rows   行区间核 [t0,t1) (单线程, 绝对 t)
+//     prep_label    ry[T][A]                                     ← exec.rows(rank_y_rows)
+//     rank_x        rx[T][A] (按 Mode 口径 / 方向, 已定向)       ← exec.rows(rank_x_rows)
+//     accum         rx × 标签集 → 统计日 [0, D) 的 Row (绝对) 按 Mode 收益口径折进 Sum[H][D]  ← exec.rows(按日切: 每日由一个线程独占, 日内行序累加)
+//                   sink.row(i, t, r) 每行一次 (线程内, 按日切: 同日的行同一线程, 行序): DropRows 丢弃 / LandRows 落地 rows[i·T + t] / 调用方自定 (引擎直接给探针组);
+//                   sink 带 kCells = true 时另收真持有格 sink.cell(i, t, a, g, pos, y) (行核内一次 walk 同出, 不另走链)
+//     run           = rank_x + accum (一个候选的完整评估); HoldStat 由 Fold stat_of
+//     run_batch     一批候选: 候选串行, 候选内全核切日 (C 小也能跑满核, 只留一张 [T][A] 的 r16)
+//   换手 (账集) 走 Stat/Book.hpp book_rows. 标签秩 ry / r16(x) 平面 rx 由调用方持有; Workspace (Scratch [tid]) 由调用方持有, ensure 幂等.
 //   出错策略: 只 assert. 【precise-math】编进 -fno-fast-math TU.
 // =============================================================================
 
 #include "factor/Stat/Contract.hpp"
+#include "factor/Stat/Fold.hpp"
+#include "factor/Stat/Host.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
-#include <cstring>
-#include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace factor::cpu::stat {
 
-using factor::stat::Frame;
-using factor::stat::Holds;
+using factor::stat::Batch;
 using factor::stat::HoldStat;
-using factor::stat::kGroups;
-using factor::stat::kMaxA;
-using factor::stat::kMaxHold;
-using factor::stat::kNoKey;
-using factor::stat::kRankNone;
-using factor::stat::Row;
+using factor::stat::Labels;
+using factor::stat::Mode;
+using factor::stat::Plane;
+using factor::stat::Span;
+using factor::stat::Sum;
 
-// 一组常驻标签 (宿主指针, 全部 [T][A]); ry 由 prep_label 填
-struct Label {
-  const uint16_t *lv = nullptr; // 做多净收益 fp16 位
-  const uint16_t *sv = nullptr; // 做空净收益 fp16 位
-  const uint8_t *m = nullptr;   // 有效位 (long / short 共用)
-  const uint16_t *ry = nullptr; // 做多标签逐行 r16 (prep_label 输出)
+// -----------------------------------------------------------------------------
+// 行区间核 (单线程, 绝对 t; 下标同 [T][A] 布局)
+// -----------------------------------------------------------------------------
+
+inline void rank_x_rows(Plane x, const uint8_t *g, Frame f, int d, int t0, int t1, int A, uint16_t *rx, Scratch &sc) {
+  for (int t = t0; t < t1; ++t) {
+    const size_t base = static_cast<size_t>(t) * A;
+    rank_x_row(KeyX{x.v + base, x.m + base, g + base}, f, d, A, rx + base, sc);
+  }
+}
+
+inline void rank_y_rows(const Label &lb, int t0, int t1, int A, uint16_t *ry, Scratch &sc) {
+  for (int t = t0; t < t1; ++t) {
+    const size_t base = static_cast<size_t>(t) * A;
+    rank_row(KeyY{lb.lv + base, lb.m + base}, A, ry + base, sc);
+  }
+}
+
+// -----------------------------------------------------------------------------
+// 流程 (Exec 出线程, 见 misc/exec.hpp)
+// -----------------------------------------------------------------------------
+
+// 调用方持有; ensure 幂等 (形状对得上零分配)
+struct Workspace {
+  std::vector<Scratch> sc; // [tid]
+  int A = 0, threads = 0;
+  void ensure(int A_, int threads_) {
+    assert(A_ >= 1 && A_ <= kMaxA && threads_ >= 1);
+    if (sc.size() < static_cast<size_t>(threads_))
+      sc.resize(static_cast<size_t>(threads_));
+    for (Scratch &s : sc)
+      if (s.a.size() != static_cast<size_t>(A_))
+        s.reserve(A_);
+    A = A_, threads = threads_;
+  }
 };
 
-namespace detail {
-
-inline float h2f(uint16_t b) {
-  _Float16 h;
-  std::memcpy(&h, &b, sizeof(h));
-  return static_cast<float>(h);
-}
-
-// ---- 每线程排序暂存 ----
-inline constexpr int kRadixBits = 11;
-inline constexpr int kRadix = 1 << kRadixBits;
-inline constexpr int kRadixPasses = 3; // 3 × 11 = 33 ≥ 32 位键
-
-struct Scratch {
-  std::vector<uint64_t> a, b; // (key << 16) | idx
-  int cnt[kRadix];
-  void reserve(int A) {
-    a.resize(static_cast<size_t>(A));
-    b.resize(static_cast<size_t>(A));
-  }
+// sink 要不要真持有格 (Sink::kCells; 不声明 = 不要)
+template <class S>
+inline constexpr bool kSinkCells = [] {
+  if constexpr (requires { S::kCells; })
+    return S::kCells;
+  else
+    return false;
+}();
+// 持有期 i 的格回调转给 sink.cell
+template <class S>
+struct SinkCells {
+  S &s;
+  int i;
+  static constexpr bool on = kSinkCells<S>;
+  void cell(int t, int a, int g, const factor::stat::Pos &p, const float *y) const { s.cell(i, t, a, g, p, y); }
 };
 
-// 一行的精确并列均秩: key(a) 给保序键或 kNoKey; out[a] = r16 / kRankNone
-//   n < 2 或全并列 → 整行 kRankNone
-template <class Key>
-inline void rank_row(const Key &key, int A, uint16_t *out, Scratch &sc) {
-  int n = 0;
-  for (int a = 0; a < A; ++a) {
-    const unsigned k = key(a);
-    sc.a[n] = (static_cast<uint64_t>(k) << 16) | static_cast<uint64_t>(a);
-    n += k != kNoKey;
-  }
-  for (int a = 0; a < A; ++a)
-    out[a] = kRankNone;
-  if (n < 2)
-    return;
-  // LSD 基数排序: 键在位 16..47, 每趟 11 位, 稳定
-  uint64_t *src = sc.a.data(), *dst = sc.b.data();
-  for (int p = 0; p < kRadixPasses; ++p) {
-    const int shift = 16 + kRadixBits * p;
-    std::fill(sc.cnt, sc.cnt + kRadix, 0);
-    for (int i = 0; i < n; ++i)
-      ++sc.cnt[(src[i] >> shift) & (kRadix - 1)];
-    int run = 0;
-    for (int d = 0; d < kRadix; ++d) {
-      const int c = sc.cnt[d];
-      sc.cnt[d] = run;
-      run += c;
-    }
-    for (int i = 0; i < n; ++i)
-      dst[sc.cnt[(src[i] >> shift) & (kRadix - 1)]++] = src[i];
-    std::swap(src, dst);
-  }
-  const auto key_at = [&](int i) { return static_cast<unsigned>(src[i] >> 16); };
-  if (!(key_at(n - 1) > key_at(0))) // 全并列 = spread 为假
-    return;
-  for (int i = 0; i < n;) {
-    int j = i + 1;
-    while (j < n && key_at(j) == key_at(i))
-      ++j;
-    const uint16_t r = factor::stat::r16_of(i, j - i, n);
-    for (int p = i; p < j; ++p)
-      out[src[p] & 0xFFFFu] = r;
-    i = j;
-  }
+// sink 的两个常用件: 丢弃 / 落地 rows[i·T + t] (rows = Row[H][T])
+struct DropRows {
+  void row(int, int, const Row &) const {}
+};
+struct LandRows {
+  Row *rows = nullptr;
+  int T = 0;
+  void row(int i, int t, const Row &r) const { rows[static_cast<size_t>(i) * T + t] = r; }
+};
+
+// 标签预处理: 一组标签的做多侧 (lb.lv / lb.m) → ry [T][A]. 常驻期算一次 (用 w.sc)
+template <class Exec>
+inline void prep_label(Exec &ex, const Label &lb, const Span &s, uint16_t *ry, Workspace &w) {
+  assert(lb.lv && lb.m && ry && w.A == s.A && w.threads >= ex.threads() && "Workspace 未 ensure 到位");
+  ex.rows(s.T, [&](int t0, int t1, int tid) { rank_y_rows(lb, t0, t1, s.A, ry, w.sc[static_cast<size_t>(tid)]); });
 }
 
-// 行区间并行: fn(t0, t1, tid). threads = 1 → 内联单线程
-template <class Fn>
-inline void par_rows(int T, int threads, Fn &&fn) {
-  assert(threads >= 1 && T >= 1);
-  if (threads == 1 || T < threads) {
-    fn(0, T, 0);
-    return;
-  }
-  const int chunk = (T + threads - 1) / threads;
-  std::vector<std::thread> th;
-  th.reserve(static_cast<size_t>(threads));
-  for (int i = 0; i < threads; ++i) {
-    const int t0 = i * chunk, t1 = std::min(T, t0 + chunk);
-    if (t0 < t1)
-      th.emplace_back([&fn, t0, t1, i] { fn(t0, t1, i); });
-  }
-  for (std::thread &t : th)
-    t.join();
+// 阶段 1: r16(x) 按口径 m.f / 方向 m.d → rx [T][A] (块内全部行, 含前后带)
+template <class Exec>
+inline void rank_x(Exec &ex, Plane x, const uint8_t *g, const Mode &m, const Span &s, uint16_t *rx, Workspace &w) {
+  assert(s.T >= 1 && s.A >= 1 && s.A <= kMaxA);
+  assert(x.v && x.m && g && rx && w.A == s.A && w.threads >= ex.threads());
+  ex.rows(s.T, [&](int t0, int t1, int tid) { rank_x_rows(x, g, m.f, m.d, t0, t1, s.A, rx, w.sc[static_cast<size_t>(tid)]); });
 }
 
-// 一 (t, hold) 行的统计. rx = 本行 r16, ws = 全部 r16 (取 t−h 行, h = hold_minutes(hold))
-inline Row row_stat(Frame f, const uint16_t *rx, int t, int A, int hold, const Label &L, const uint16_t *ws) {
-  using ull = unsigned long long;
-  Row r;
-  const size_t base = static_cast<size_t>(t) * A;
-  const int h = factor::stat::hold_minutes(hold);
-  // ---- rank-AC (lag = h), 与标签无关 ----
-  if (t >= h) {
-    const uint16_t *rp = ws + static_cast<size_t>(t - h) * A;
-    ull n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-    for (int a = 0; a < A; ++a) {
-      const ull x = rx[a], y = rp[a];
-      const bool ok = rx[a] != kRankNone && rp[a] != kRankNone;
-      n += ok;
-      sx += ok ? x : 0;
-      sy += ok ? y : 0;
-      sxx += ok ? x * x : 0;
-      syy += ok ? y * y : 0;
-      sxy += ok ? x * y : 0;
-    }
-    bool ok = false;
-    r.ac = factor::stat::pearson_int(n, sx, sy, sxx, syy, sxy, ok);
-    r.ok_ac = ok ? 1u : 0u;
-  }
-  // ---- 标签侧: 段末尾部掩掉 (仅分钟档) ----
-  if (factor::stat::tail_masked(t, hold))
-    return r;
-  const uint16_t *ry = L.ry + base, *lv = L.lv + base, *sv = L.sv + base;
-  ull n = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0;
-  double smk = 0.0, ssv = 0.0, s0 = 0.0, gs[kGroups] = {};
-  int gc[kGroups] = {};
-  for (int a = 0; a < A; ++a) {
-    const ull x = rx[a], y = ry[a];
-    const bool ok = rx[a] != kRankNone && ry[a] != kRankNone;
-    n += ok;
-    sx += ok ? x : 0;
-    sy += ok ? y : 0;
-    sxx += ok ? x * x : 0;
-    syy += ok ? y * y : 0;
-    sxy += ok ? x * y : 0;
-    const float yl = h2f(lv[a]), ys = h2f(sv[a]);
-    const int g = ok ? factor::stat::grp_of(rx[a]) : 0;
-    smk += ok ? yl : 0.f;
-    ssv += ok ? ys : 0.f;
-    s0 += (ok && g == 0) ? ys : 0.f;
-    gs[g] += ok ? yl : 0.f;
-    gc[g] += ok;
-  }
-  factor::stat::finish_row(f, n, sx, sy, sxx, syy, sxy, smk, ssv, gs, gc, s0, r);
-  return r;
-}
-
-} // namespace detail
-
-// 标签预处理: 做多标签 (fp16 位 + 有效位) 逐行 r16 → ry [T][A]. 常驻期算一次
-inline void prep_label(const uint16_t *lv, const uint8_t *m, int T, int A, uint16_t *ry, int threads) {
-  assert(T >= 1 && A >= 1 && A <= kMaxA);
-  std::vector<detail::Scratch> sc(static_cast<size_t>(threads));
-  for (detail::Scratch &s : sc)
-    s.reserve(A);
-  detail::par_rows(T, threads, [&](int t0, int t1, int tid) {
-    for (int t = t0; t < t1; ++t) {
-      const size_t base = static_cast<size_t>(t) * A;
-      detail::rank_row([&](int a) { return m[base + a] ? factor::stat::ord(detail::h2f(lv[base + a])) : kNoKey; }, A,
-                       ry + base, sc[static_cast<size_t>(tid)]);
-    }
-  });
-}
-
-// 评估: x (口径 f) + hd.n 组预处理标签 → rows[hd.n][T]. ws = 工作区 [T][A] uint16 (调用方分配, 跨因子复用)
-inline void eval(const float *xv, const uint8_t *xm, Frame f, int T, int A, const Holds &hd, const Label *lab, uint16_t *ws, Row *rows,
-                 int threads) {
-  assert(T >= 1 && A >= 1 && A <= kMaxA && static_cast<long long>(T) * A < (1LL << 31));
-  factor::stat::assert_holds(hd);
-  for (int i = 0; i < hd.n; ++i)
-    assert(lab[i].lv && lab[i].sv && lab[i].m && lab[i].ry && "标签未预处理 (prep_label)");
-  // 阶段 1: r16(x) → ws. CS 排序; TS 量化
-  if (f == Frame::CS) {
-    std::vector<detail::Scratch> sc(static_cast<size_t>(threads));
-    for (detail::Scratch &s : sc)
-      s.reserve(A);
-    detail::par_rows(T, threads, [&](int t0, int t1, int tid) {
-      for (int t = t0; t < t1; ++t) {
+// 阶段 2: rx × L 组标签 → 统计行 [t_lo, t_hi) 的 Row (绝对), 每行先 sink.row 再按收益口径 m.r 折进 day[i·D + 日] (覆盖; D = s.days(); 一日一线程, 行序累加)
+template <class Exec, class Sink>
+inline void accum(Exec &ex, const Span &s, const uint16_t *rx, const Labels &L, const Mode &m, Sum *day, Sink &&sink) {
+  factor::stat::assert_span(s);
+  factor::stat::assert_labels(L, s.g.S, true);
+  const int H = L.hd.n, A = s.A, S = s.g.S, D = s.days();
+  assert(rx && day);
+  ex.rows(D, [&](int d0, int d1, int) {
+    for (int dd = d0; dd < d1; ++dd) {
+      for (int i = 0; i < H; ++i)
+        day[static_cast<size_t>(i) * D + dd] = Sum{};
+      for (int t = s.t_lo + dd * S; t < s.t_lo + (dd + 1) * S; ++t) {
         const size_t base = static_cast<size_t>(t) * A;
-        detail::rank_row([&](int a) { return xm[base + a] ? factor::stat::ord(xv[base + a]) : kNoKey; }, A, ws + base,
-                         sc[static_cast<size_t>(tid)]);
+        for (int i = 0; i < H; ++i) {
+          const Hold hd = hold_on(L.hd.k[i], s.g);
+          const Row r = row_stat(rx + base, t >= hd.h ? rx + base - static_cast<size_t>(hd.h) * A : nullptr, L.l[i].at(base), L.eo + base,
+                                 factor::stat::chain_of(t, s, hd), hd.opens(t), SinkCells<std::remove_reference_t<Sink>>{sink, i});
+          sink.row(i, t, r);
+          day[static_cast<size_t>(i) * D + dd].add(r, m.r);
+        }
       }
-    });
-  } else {
-    detail::par_rows(T, threads, [&](int t0, int t1, int) {
-      for (size_t i = static_cast<size_t>(t0) * A, e = static_cast<size_t>(t1) * A; i < e; ++i)
-        ws[i] = xm[i] ? factor::stat::r16_quant(xv[i]) : kRankNone;
-    });
-  }
-  // 阶段 2: 每 (t, h) 一行统计
-  detail::par_rows(T, threads, [&](int t0, int t1, int) {
-    for (int t = t0; t < t1; ++t) {
-      const uint16_t *rx = ws + static_cast<size_t>(t) * A;
-      for (int i = 0; i < hd.n; ++i)
-        rows[static_cast<size_t>(i) * T + t] = detail::row_stat(f, rx, t, A, hd.h[i], lab[i], ws);
     }
   });
+}
+
+// 一个候选的完整评估 = rank_x (→ rx) + accum → day[hd.n][D]
+template <class Exec, class Sink>
+inline void run(Exec &ex, Plane x, const uint8_t *g, const Mode &m, const Span &s, const Labels &L, uint16_t *rx, Workspace &w, Sum *day, Sink &&sink) {
+  rank_x(ex, x, g, m, s, rx, w);
+  accum(ex, s, rx, L, m, day, sink);
+}
+
+// 一批候选 (同口径 m): B.x[c] 各一张 [T][A] (块形) → day[(c·H + i)·D + 日]; rx = r16 工作平面 (候选间复用, 跑完是最后一个候选的秩)
+template <class Exec>
+inline void run_batch(Exec &ex, const Batch &B, const uint8_t *g, const Mode &m, const Span &s, const Labels &L, uint16_t *rx, Workspace &w, Sum *day) {
+  assert(B.C >= 1 && g && rx && day);
+  const size_t H = static_cast<size_t>(L.hd.n), D = static_cast<size_t>(s.days());
+  for (int c = 0; c < B.C; ++c)
+    run(ex, B.x[c], g, m, s, L, rx, w, day + c * H * D, DropRows{});
 }
 
 } // namespace factor::cpu::stat

@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "A191#044",
+ "expr": "CsRank(TsLinFix(TsRankRoll(TsWmaRoll(TsCorrRoll(bar.1d.low_adj_day, TsMeanRoll(bar.1d.volume_day, d), d), d), d), TsRankRoll(TsWmaRoll(TsDeltaRoll(bar.1d.vwap_adj_day, d), d), d), w))",
+ "note": "低价与均量同步、均价上行二者合成：量能承接叠加价格动量，赚趋势延续"
+}

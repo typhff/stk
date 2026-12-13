@@ -3,10 +3,10 @@
 // encode 的数据入口. 两条要点:
 //
 // 1. 列举 (list_archive): 某日 RAR 里"实际有哪些资产、每个文件多大"的唯一
-//    来源. encode 不再依赖人工 universe 名单, 必须先问包. `unrar l` 只读索引,
+//    来源. encode 不依赖人工资产名单, 必须先问包. `unrar l` 只读索引,
 //    单包实测 ~0.3s.
 //
-// 2. 批量流式读取 (stream_archive_files): 不再把 CSV 落到磁盘再读回来.
+// 2. 批量流式读取 (stream_archive_files): 不把 CSV 落到磁盘再读回来.
 //    - 落盘往返的代价: 单日解压后 46 GB, 4 TB 压缩数据 ≈ 690 天 ⇒ 32 TB 无谓
 //      写入 + 等量读回. 可用内存只有 ~15 GB, page cache 兜不住, 是真实的 SSD
 //      写入与刷盘带宽.
@@ -37,7 +37,7 @@ struct ArchiveEntry {
 
 // 列举结果. Missing 与 Corrupt 必须分开, 且都不能和 "Ok + 空表" 混为一谈:
 // 调用方靠"列举出多少资产"反推"这一天是否齐备", 而 Missing 下条目表恒为空,
-// 混在一起就会把"没源可读"读成"没活可干" (见 encoding_producer 的完成标记).
+// 混在一起就会把"没源可读"读成"没活可干" (见 encode_producer 的完成标记).
 enum class ArchiveListStatus {
   Ok,      // unrar 正常退出, entries 是这个包的真实内容
   Missing, // 包不在盘上 — 不是错误, 这一天单纯没有源

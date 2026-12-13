@@ -1,10 +1,20 @@
-// Scan Service - Manages database scanning and coverage checking
+// Scan Service - orders / L2 归档扫盘 + 回测区间覆盖检查 (单 worker)
+//
+// 线程模型 (gui/util/Service.hpp, 随对象):
+//   - GUI 线程 (StateManager): Request({seq, mode}); 帧首 handoff.take() → Asset::adopt 换进 + 留存覆盖结论
+//   - worker:   run = [扫 orders → 扫 archive] (RescanStorage) → 回测日历 → 覆盖统计 → 判定, 产物整件 post
+//               只读 data_.asset / data_.asset_info (StateManager 保证扫描在飞期间 GUI 不换它们)
+//   - UI:       进度面 = 自身 (Scanning: 扫盘 天 / 月; Running: 覆盖统计 交易日)
 #pragma once
 
-#include <atomic>
-#include <boost/asio/awaitable.hpp>
-#include <boost/asio/io_context.hpp>
-#include <functional>
+#include "gui/util/Service.hpp"
+#include "misc/date.hpp"
+#include "misc/exec.hpp"
+#include "shared/Asset.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -13,158 +23,90 @@ struct SharedData;
 
 namespace GUI::Database {
 
-using boost::asio::awaitable;
-using boost::asio::io_context;
-
-// ============================================================================
-// Scan Status
-// ============================================================================
-
-enum class ScanStatus {
-  Idle,
-
-  // Scan phases (fine-grained)
-  InitializingCheck,  // Starting scan coroutine
-  CheckingFileSystem, // Checking if directories exist
-  ScanningBinary,     // Scanning binary database
-  ScanningArchive,    // Scanning archive database
-  ComputingCoverage,  // Computing backtest coverage
-  AnalyzingStatus,    // Determining database status
-
-  // Final states
-  Completed,
-  Error
-};
-
 enum class ScanMode {
-  RecomputeCoverage, // 只用已有 binary/archive 扫描缓存重算 backtest coverage
-  RescanStorage      // 底层 binary/archive 可能变了, 重新逐日扫盘
+  RecomputeCoverage, // 只用已有 orders / archive 扫描缓存重算 backtest coverage
+  RescanStorage      // 底层 orders / archive 可能变了, 重新逐日扫盘
 };
 
 // ============================================================================
 // Database Check Types
 // ============================================================================
 
-enum class DatabaseStatus {
-  Unchecked,   // Not checked yet (initial state)
-  Pass,        // Binary fully covers backtest period
-  Incomplete,  // Binary incomplete but can encode from archive
-  NeedArchive, // Binary incomplete, missing dates have no archive
-  NotEncoded,  // Binary doesn't exist, needs encoding
-  NoData,      // Both binary and archive don't exist
-  Error        // Configuration error or other exception
+// 只看有没有能做的事: archive 有而 orders 无的天 = 待编码; 两者皆无的天 = raw 缺口, 编码补不上, 不影响状态
+enum class CoverageStatus {
+  Unchecked, // 未扫描
+  Pending,   // 有待编码的天
+  Done,      // 无待编码的天 (raw 缺口不计)
+  NoData     // orders 与 archive 都不存在
 };
 
-struct BinaryDatabaseInfo {
+struct OrdersInfo {
   bool exists = false;
   std::string path;
   size_t total_dates = 0;
-  std::vector<std::string> available_dates;
+  std::vector<misc::Ymd> available_dates;
 };
 
-struct ArchiveDatabaseInfo {
+struct ArchiveInfo {
   bool exists = false;
   std::string path;
   size_t total_dates = 0;
-  std::vector<std::string> available_dates;
+  std::vector<misc::Ymd> available_dates;
 };
 
-struct DatabaseCheckResult {
-  DatabaseStatus status = DatabaseStatus::Unchecked;
+struct CoverageCheck {
+  CoverageStatus status = CoverageStatus::Unchecked;
   std::string error_message;
 
-  // Binary database
-  BinaryDatabaseInfo binary;
+  // Orders
+  OrdersInfo orders;
 
   // Archive database
-  ArchiveDatabaseInfo archive;
+  ArchiveInfo archive;
 
   // Coverage analysis
   size_t required_dates = 0;  // Required trading days in backtest period
-  size_t binary_coverage = 0; // Binary covered dates
+  size_t orders_coverage = 0; // orders 覆盖的天数
 
-  // Missing details
-  std::vector<std::string> missing_dates;      // All missing dates
-  std::vector<std::string> missing_can_encode; // Missing but has archive
-  std::vector<std::string> missing_no_archive; // Missing without archive
-
-  // Helper: L2 覆盖检查通过 (binary 覆盖回测区间内全部交易日)
-  bool is_pass() const {
-    return status == DatabaseStatus::Pass;
-  }
-
-  const char *get_status_string() const {
-    switch (status) {
-    case DatabaseStatus::Unchecked:
-      return "Not checked";
-    case DatabaseStatus::Pass:
-      return "Pass";
-    case DatabaseStatus::Incomplete:
-      return "Incomplete";
-    case DatabaseStatus::NeedArchive:
-      return "NeedArchive";
-    case DatabaseStatus::NotEncoded:
-      return "NotEncoded";
-    case DatabaseStatus::NoData:
-      return "NoData";
-    case DatabaseStatus::Error:
-      return "ERROR";
-    }
-    return "UNKNOWN";
-  }
+  // Missing details (orders 缺的天 = pending ∪ gaps)
+  std::vector<misc::Ymd> pending; // 有 archive, 待编码
+  std::vector<misc::Ymd> gaps;    // raw 缺口: archive 也没有
 };
 
 // ============================================================================
 // Scan Service
 // ============================================================================
 
-class ScanService {
-  // StateManager needs direct access to spawn coroutine
-  friend class StateManager;
+struct ScanRequest {
+  uint64_t seq = 0; // 请求代 (StateManager 发), 交接原样带回
+  ScanMode mode = ScanMode::RecomputeCoverage;
+};
 
-private:
-  SharedData &data_;
-  io_context &io_;
+// 交接件: scan 空 = 两库皆无 (NoData), Asset 不动
+struct ScanResult {
+  uint64_t seq = 0;
+  std::optional<AssetScan> scan;
+  CoverageCheck coverage;
+};
 
-  std::atomic<bool> is_scanning_{false};
-  ScanStatus status_ = ScanStatus::Idle;
-  DatabaseCheckResult last_check_;
-  std::function<void()> on_complete_callback_;
+class ScanService : public Service<ScanService, ScanRequest>, public Progress {
+  friend Service<ScanService, ScanRequest>;
 
 public:
-  ScanService(SharedData &data, io_context &io);
+  static constexpr const char *kName = "ScanWorker";
+  explicit ScanService(SharedData &data); // 末尾 Start
+  ~ScanService() { Stop(); }
 
-  // ============================================================================
-  // Lifecycle
-  // ============================================================================
-
-  // Unified trigger entry (atomic protection, ignores concurrent requests)
-  void trigger_scan(ScanMode mode);
-
-  // Set callback to be called when scan completes
-  void set_on_complete(std::function<void()> callback) { on_complete_callback_ = std::move(callback); }
-
-  // ============================================================================
-  // Query
-  // ============================================================================
-
-  ScanStatus get_status() const { return status_; }
-  bool is_scanning() const { return is_scanning_.load(); }
-  bool is_idle() const {
-    return status_ == ScanStatus::Idle ||
-           status_ == ScanStatus::Completed ||
-           status_ == ScanStatus::Error;
-  }
-
-  const DatabaseCheckResult &get_last_check_result() const { return last_check_; }
-  const char *get_status_string() const;
+  Mailbox<ScanResult> handoff; // worker 每轮收尾 post, StateManager 帧首 take
 
 private:
-  // get_status_string 返回裸指针, 带进度的那两个阶段需要一块常驻缓冲
-  mutable char status_buf_[64] = {};
+  static constexpr Phase kStart = Phase::Scanning;
+  Progress &board() { return *this; }
+  bool run(ScanRequest &req);
 
-  // Complete scan flow (coroutine)
-  awaitable<void> coro_scan(ScanMode mode);
+  SharedData &data_;
+  // ---- worker 私有: 扫盘 (内核路径解析, 线程数按盘队列定) / 覆盖统计 (纯 CPU, 核数) 两个常驻执行器 ----
+  std::unique_ptr<misc::exec::ForkJoin> io_ex_, cpu_ex_;
 };
 
 } // namespace GUI::Database

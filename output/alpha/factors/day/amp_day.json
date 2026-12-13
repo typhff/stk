@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "日振幅",
+ "expr": "CsRank(TsNeg(TsMeanRoll(TsLogRatio(bar.1d.high_day, bar.1d.low_day), d)))",
+ "note": "日振幅大者弱：高波吸引博弈资金被高估，赚低波溢价"
+}

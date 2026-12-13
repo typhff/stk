@@ -1,63 +1,30 @@
 #include "misc/parquet.hpp"
-
-#include "misc/fs.hpp"
+#include "misc/cross_platform.hpp"
 
 #include <arrow/array.h>
 #include <arrow/io/file.h>
+#include <arrow/memory_pool.h>
 #include <arrow/result.h>
 #include <arrow/type.h>
 #include <arrow/util/compression.h>
 #include <parquet/arrow/reader.h>
 #include <parquet/arrow/writer.h>
+#include <parquet/file_reader.h>
 #include <parquet/metadata.h>
 #include <parquet/properties.h>
 #include <parquet/schema.h>
+#include <parquet/statistics.h>
+#include <parquet/types.h>
 
 #include <algorithm>
 #include <cassert>
 #include <chrono>
 #include <cmath>
-#include <limits>
 #include <string>
 
 namespace misc::pq {
 
 namespace fs = std::filesystem;
-
-// ----------------------------------------------------------------------------
-// 路径
-// ----------------------------------------------------------------------------
-fs::path month_path(std::string_view ym, std::string_view name) {
-  assert(ym.size() == 7 && ym[4] == '-');
-  return git_root() / "output" / "fundamental" / ym /
-         (std::string(name) + ".parquet");
-}
-
-fs::path meta_path(std::string_view name) {
-  return git_root() / "output" / "fundamental" / "_meta" /
-         (std::string(name) + ".parquet");
-}
-
-std::vector<std::pair<std::string, fs::path>>
-list_month_files(std::string_view name) {
-  std::vector<std::pair<std::string, fs::path>> out;
-  fs::path data_root = git_root() / "output" / "fundamental";
-  assert(fs::exists(data_root));
-  std::string fname = std::string(name) + ".parquet";
-
-  for (auto &ent : fs::directory_iterator(data_root)) {
-    if (!ent.is_directory())
-      continue;
-    std::string ym = ent.path().filename().string();
-    if (ym.size() != 7 || ym[4] != '-')
-      continue;
-    fs::path p = ent.path() / fname;
-    if (fs::exists(p))
-      out.emplace_back(std::move(ym), std::move(p));
-  }
-  std::sort(out.begin(), out.end());
-  return out;
-}
 
 // ----------------------------------------------------------------------------
 // 读写
@@ -119,7 +86,7 @@ void write_table_atomic(const fs::path &path,
   assert(out_res.ok() && "pq::write_table_atomic: tmp 无法打开");
   auto props = parquet::WriterProperties::Builder()
                    .compression(arrow::Compression::ZSTD)
-                   ->compression_level(19)
+                   ->compression_level(3)
                    ->build();
   // chunk_size 须 > 0 (0 行表写 1 个空 row group).
   auto st = parquet::arrow::WriteTable(*t, arrow::default_memory_pool(),
@@ -149,13 +116,21 @@ void append_table_atomic(const fs::path &path,
   write_table_atomic(path, res.ValueOrDie());
 }
 
+void release_unused_memory() {
+  arrow::default_memory_pool()->ReleaseUnused();
+  trim_heap();
+}
+
 // ----------------------------------------------------------------------------
 // Col
 // ----------------------------------------------------------------------------
 Col::Col(std::shared_ptr<arrow::Array> a)
-    : arr_(std::move(a)), type_(static_cast<int>(arr_->type_id())) {}
-
-bool Col::null(std::int64_t i) const { return arr_->IsNull(i); }
+    : arr_(std::move(a)), type_(static_cast<int>(arr_->type_id())), offset_(arr_->offset()),
+      nulls_(arr_->null_count() != 0 ? arr_->null_bitmap_data() : nullptr) {
+  const arrow::ArrayData &d = *arr_->data();
+  if (d.buffers.size() > 1 && d.buffers[1])
+    values_ = d.buffers[1]->data();
+}
 
 namespace {
 
@@ -184,8 +159,45 @@ inline std::int32_t sv_to_yyyymmdd(std::string_view s) {
 
 } // namespace
 
+std::int32_t max_yyyymmdd(const fs::path &path, const std::string &column) {
+  const std::unique_ptr<parquet::ParquetFileReader> r =
+      parquet::ParquetFileReader::OpenFile(path.string(), /*memory_map=*/true);
+  const std::shared_ptr<parquet::FileMetaData> md = r->metadata();
+  const int c = md->schema()->ColumnIndex(column);
+  assert(c >= 0 && "pq::max_yyyymmdd: 列不存在");
+  const parquet::ColumnDescriptor *d = md->schema()->Column(c);
+  const bool ts = d->physical_type() == parquet::Type::INT64 && d->logical_type()->is_timestamp();
+  assert((ts || (d->physical_type() == parquet::Type::BYTE_ARRAY && d->logical_type()->is_string())) &&
+         "pq::max_yyyymmdd: 列类型须为 timestamp / string");
+  assert((!ts || static_cast<const parquet::TimestampLogicalType &>(*d->logical_type()).time_unit() ==
+                     parquet::LogicalType::TimeUnit::NANOS) &&
+         "pq::max_yyyymmdd: timestamp 须为 ns");
+  std::int32_t out = 0;
+  for (int g = 0; g < md->num_row_groups(); ++g) {
+    const std::unique_ptr<parquet::ColumnChunkMetaData> cc = md->RowGroup(g)->ColumnChunk(c);
+    if (cc->num_values() == 0)
+      continue;
+    assert(cc->is_stats_set() && "pq::max_yyyymmdd: 缺列统计");
+    const std::shared_ptr<parquet::Statistics> st = cc->statistics();
+    if (!st->HasMinMax()) {
+      assert(st->null_count() == cc->num_values() && "pq::max_yyyymmdd: 有值却无 min/max");
+      continue;
+    }
+    std::int32_t m = 0;
+    if (ts) {
+      m = ns_to_yyyymmdd(std::static_pointer_cast<parquet::Int64Statistics>(st)->max());
+    } else {
+      const parquet::ByteArray &b = std::static_pointer_cast<parquet::ByteArrayStatistics>(st)->max();
+      m = sv_to_yyyymmdd(std::string_view(reinterpret_cast<const char *>(b.ptr), b.len));
+    }
+    assert(m > 0 && "pq::max_yyyymmdd: 统计 max 非 YYYYMMDD");
+    out = std::max(out, m);
+  }
+  return out;
+}
+
 std::int32_t Col::yyyymmdd(std::int64_t i) const {
-  if (arr_->IsNull(i))
+  if (null(i))
     return 0;
   switch (type_) {
   case arrow::Type::TIMESTAMP:
@@ -205,6 +217,16 @@ std::int32_t Col::yyyymmdd(std::int64_t i) const {
   }
 }
 
+int Col::minute_of_day(std::int64_t i) const {
+  if (null(i))
+    return -1;
+  assert(type_ == arrow::Type::TIMESTAMP && "Col::minute_of_day: 列类型须为 timestamp");
+  constexpr std::int64_t kNsPerMin = 60'000'000'000LL;
+  const std::int64_t ns = static_cast<const arrow::TimestampArray &>(*arr_).Value(i);
+  const std::int64_t m = ns >= 0 ? ns / kNsPerMin : (ns - kNsPerMin + 1) / kNsPerMin; // floor
+  return static_cast<int>(((m % 1440) + 1440) % 1440);
+}
+
 void Col::yyyymmdd_all(std::vector<std::int32_t> &out) const {
   const std::int64_t n = arr_ ? arr_->length() : 0;
   out.resize(static_cast<std::size_t>(n));
@@ -214,12 +236,11 @@ void Col::yyyymmdd_all(std::vector<std::int32_t> &out) const {
   if (type_ == arrow::Type::TIMESTAMP) {
     const std::int64_t *v =
         static_cast<const arrow::TimestampArray &>(*arr_).raw_values();
-    const bool nullable = arr_->null_count() != 0;
     std::int64_t prev_ns = 0;
     std::int32_t prev_ymd = 0;
     bool have = false;
     for (std::int64_t i = 0; i < n; ++i) {
-      if (nullable && arr_->IsNull(i)) {
+      if (null(i)) {
         out[static_cast<std::size_t>(i)] = 0;
         continue;
       }
@@ -240,35 +261,8 @@ void Col::yyyymmdd_all(std::vector<std::int32_t> &out) const {
     out[static_cast<std::size_t>(i)] = yyyymmdd(i);
 }
 
-float Col::f32(std::int64_t i) const {
-  if (arr_->IsNull(i))
-    return std::numeric_limits<float>::quiet_NaN();
-  switch (type_) {
-  case arrow::Type::DOUBLE:
-    return static_cast<float>(
-        static_cast<const arrow::DoubleArray &>(*arr_).Value(i));
-  case arrow::Type::FLOAT:
-    return static_cast<const arrow::FloatArray &>(*arr_).Value(i);
-  case arrow::Type::INT64:
-    return static_cast<float>(
-        static_cast<const arrow::Int64Array &>(*arr_).Value(i));
-  case arrow::Type::INT32:
-    return static_cast<float>(
-        static_cast<const arrow::Int32Array &>(*arr_).Value(i));
-  case arrow::Type::INT16:
-    return static_cast<float>(
-        static_cast<const arrow::Int16Array &>(*arr_).Value(i));
-  case arrow::Type::INT8:
-    return static_cast<float>(
-        static_cast<const arrow::Int8Array &>(*arr_).Value(i));
-  default:
-    assert(false && "Col::f32: 列类型须为 double / float / int");
-    return std::numeric_limits<float>::quiet_NaN();
-  }
-}
-
 int Col::i32(std::int64_t i, int def) const {
-  if (arr_->IsNull(i))
+  if (null(i))
     return def;
   switch (type_) {
   case arrow::Type::INT8:
@@ -296,7 +290,7 @@ int Col::i32(std::int64_t i, int def) const {
 }
 
 std::string_view Col::str(std::int64_t i) const {
-  if (arr_->IsNull(i))
+  if (null(i))
     return {};
   switch (type_) {
   case arrow::Type::STRING: {

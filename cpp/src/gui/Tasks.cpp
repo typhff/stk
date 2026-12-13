@@ -1,13 +1,26 @@
 #include "gui/Tasks.hpp"
+#include "gui/account/AccountHub.hpp"
+#include "gui/compute/ComputeHub.hpp"
+#include "gui/engine/EngineHub.hpp"
+#include "gui/quote/QuoteHub.hpp"
+#include "gui/task_agent/TaskAgent.hpp"
+#include "gui/task_alpha/TaskAlpha.hpp"
+#include "gui/task_beta/TaskBeta.hpp"
 #include "gui/task_database/TaskDatabase.hpp"
-#include "gui/task_factors/TaskFactors.hpp"
 #include "gui/task_features/TaskFeatures.hpp"
-#include "gui/task_icon_bar/TaskIconBar.hpp"
+#include "gui/task_live/TaskLive.hpp"
+#include "gui/task_market/TaskMarket.hpp"
 #include "gui/task_settings/TaskSettings.hpp"
-#include "gui/task_system_info/TaskSystemInfo.hpp"
 #include "gui/task_tools/TaskTools.hpp"
 #include "imgui.h"
+#include "misc/cross_platform.hpp"
+#include "misc/epoch.hpp"
 #include "shared/SharedData.hpp"
+
+#include <cassert>
+#include <memory>
+#include <string>
+#include <utility>
 
 namespace GUI {
 
@@ -16,18 +29,82 @@ ImVec4 StatusColor(TaskStatus::Kind kind) {
   switch (kind) {
   case TaskStatus::Kind::Muted:
     return ImVec4(0.5f, 0.5f, 0.5f, 1.0f); // Gray
-  case TaskStatus::Kind::Busy:
-    return ImVec4(0.7f, 0.4f, 1.0f, 1.0f); // Purple
+  case TaskStatus::Kind::Ready:
+    return ImVec4(0.0f, 1.0f, 0.0f, 1.0f); // Green
   case TaskStatus::Kind::Warn:
     return ImVec4(1.0f, 0.8f, 0.2f, 1.0f); // Yellow
   case TaskStatus::Kind::Error:
     return ImVec4(1.0f, 0.0f, 0.0f, 1.0f); // Red
-  case TaskStatus::Kind::Ready:
-    return ImVec4(0.0f, 1.0f, 0.0f, 1.0f); // Green
+  case TaskStatus::Kind::Busy:
+    return ImVec4(0.7f, 0.4f, 1.0f, 1.0f); // Purple
   case TaskStatus::Kind::None:
     break;
   }
-  return ImVec4(0.0f, 1.0f, 1.0f, 1.0f); // Cyan (不应到达)
+  assert(false && "Kind::None 无色");
+  return {};
+}
+
+TaskStatus::Kind PhaseKind(Phase p) {
+  switch (p) {
+  case Phase::Idle:
+  case Phase::Cancelled:
+    return TaskStatus::Kind::Muted;
+  case Phase::Scanning:
+  case Phase::Loading:
+  case Phase::Running:
+    return TaskStatus::Kind::Busy;
+  case Phase::Done:
+    return TaskStatus::Kind::Ready;
+  }
+  assert(false && "unknown Phase");
+  return TaskStatus::Kind::None;
+}
+
+TaskStatus ProgressStatus(const Progress &p, const char *verb) {
+  const Phase ph = p.phase.load(std::memory_order_acquire);
+  if (ph == Phase::Idle)
+    return {};
+  const TaskStatus::Kind kind = PhaseKind(ph);
+  const bool busy = kind == TaskStatus::Kind::Busy;
+  std::string text = busy && verb ? verb : PhaseName(ph);
+  const size_t total = p.total.load(std::memory_order_relaxed);
+  if (busy && total > 0)
+    text += " " + std::to_string(100 * p.done.load(std::memory_order_relaxed) / total) + "%";
+  return {kind, std::move(text)};
+}
+
+void TextPhase(Phase p) { ImGui::TextColored(StatusColor(PhaseKind(p)), "%s", PhaseName(p)); }
+
+void TextProgress(const Progress &p) {
+  const Phase ph = p.phase.load(std::memory_order_acquire);
+  const size_t total = p.total.load(std::memory_order_relaxed);
+  if (p.busy() && total > 0)
+    ImGui::TextColored(StatusColor(PhaseKind(ph)), "%s %zu/%zu", PhaseName(ph), p.done.load(std::memory_order_relaxed), total);
+  else
+    TextPhase(ph);
+}
+
+TaskStatus RowStatus(const SharedData &data, const TaskHandle &t, int idx) {
+  if (!t.Status)
+    return {};
+  if (idx >= 0 || t.tabs.empty())
+    return t.Status(data, idx);
+  return SpanStatus(data, t, 0, (int)t.tabs.size());
+}
+
+TaskStatus SpanStatus(const SharedData &data, const TaskHandle &t, int lo, int hi) {
+  assert(0 <= lo && lo <= hi && hi <= (int)t.tabs.size());
+  if (!t.Status)
+    return {};
+  TaskStatus top;
+  for (int j = lo; j < hi; j++) {
+    TaskStatus s = t.Status(data, j);
+    if (s.kind > top.kind)
+      top = std::move(s);
+  }
+  if (top.kind == TaskStatus::Kind::Ready)
+    top.text = "done";
+  return top;
 }
 
 // 切换选中叶子: 跨任务时触发 OnCollapse/OnExpand, 同任务内切 tab 不触发
@@ -53,18 +130,28 @@ void TaskTree::Select(int task_idx, int tab_idx) {
 
 TaskTree CreateAllTasks(SharedData &data) {
   TaskTree tree;
-  tree.tasks.reserve(6);
+  tree.tasks.reserve(9);
 
+  // 跨任务共用的四个 Hub: 行情 (Database 的 Sync 页读状态, Market 各页 / Live 行情图用), 计算 (Beta / Alpha 两个 Compute 页, Features 读轮次),
+  // 因子引擎 (Alpha 写因子 / 编辑组合, Market 画), 账户净值 (Live 交快照、拉资金流水; 行情经 Quote::AccountFeed 取其输入与当日, Market 经行情的帧画)
+  const auto account = std::make_shared<Account::AccountHub>();
+  const auto quote = std::make_shared<Quote::QuoteHub>(account);
+  const auto compute = std::make_shared<Compute::ComputeHub>();
+  const auto engine = std::make_shared<Engine::EngineHub>();
   tree.tasks.push_back(Tasks::CreateSettingsTask());
-  tree.tasks.push_back(Tasks::CreateSystemInfoTask());
-  tree.tasks.push_back(Tasks::CreateDatabaseTask());
-  tree.tasks.push_back(Tasks::CreateFeaturesTask());
-  tree.tasks.push_back(Tasks::CreateFactorsTask());
+  tree.tasks.push_back(Tasks::CreateDatabaseTask(quote));
+  tree.tasks.push_back(Tasks::CreateBetaTask(compute));
+  tree.tasks.push_back(Tasks::CreateAlphaTask(compute, engine));
+  tree.tasks.push_back(Tasks::CreateMarketTask(quote, engine));
+  tree.tasks.push_back(Tasks::CreateLiveTask(quote, account));
+  tree.tasks.push_back(Tasks::CreateFeaturesTask(compute));
+  tree.tasks.push_back(Tasks::CreateAgentTask());
   tree.tasks.push_back(Tasks::CreateToolsTask());
 
   // 按 push 顺序立即 Init 一遍 (与"选中才 Draw"解耦, 后台检查提前起):
-  // Settings 先把 config.json 落到内存, Database 才能在第一帧前拿到真实
+  // Settings 先把 settings.json 落到内存, Database 才能在第一帧前拿到真实
   // backtest range 去跑覆盖检查 —— 顺序即依赖, 不需要额外判断.
+  // Update 也按此序: Beta 先推进计算面, Features 同帧读到.
   for (auto &handle : tree.tasks) {
     if (handle.Init)
       handle.Init(data);
@@ -101,31 +188,32 @@ void CleanupAllTasks(TaskTree &tree) {
 }
 
 void ReinitAllTasks(TaskTree &tree, SharedData &data) {
-  // Asset 不保留: 重建后 binary.scanned == false, StateManager 会走 RescanStorage
-  // 重扫一遍 —— 一次扫描是几百次 stat + 读 .stat (见 Asset::coro_scan_binary_database),
-  // 百毫秒量级, 不值得为省它把七个字段搬出来再搬回去 (轴与 date_info 必须同生
+  // Asset 不保留: 重建后 orders.scanned == false, StateManager 会走 RescanStorage
+  // 重扫一遍 —— 一次扫描是几百次读日文件头 + 目录 (见 Asset::scan_orders),
+  // 百毫秒量级, 不值得为省它把七个字段搬出来再搬回去 (帧目录与 items 必须同生
   // 同死, 漏一个就是无主下标).
 
-  // Step 1: Cleanup existing tasks
+  const Reinit carry = data.reinit;
+  const int task = tree.selected, tab = tree.tasks[task].selected_tab;
+
+  // Step 1: Cleanup existing tasks (全部服务 Stop + join)
   CleanupAllTasks(tree);
 
-  // Step 2: Cleanup icon bar
-  TaskIconBar::CleanupIconBar();
-
-  // Step 3: Completely rebuild SharedData by placement new (destroys all state)
+  // Step 2: Completely rebuild SharedData by placement new (destroys all state); 进程级缓存换代, 各自下次用到时按盘重读
   data.~SharedData();
+  trim_heap();
+  misc::next_epoch();
   new (&data) SharedData();
+  data.reinit = {.online = carry.online, .append = carry.append};
 
-  // Step 4: Restore config reinit callback
+  // Step 3: Restore config reinit callback
   data.config.reinit_callback = [&data]() {
-    data.request_reinit = true;
+    data.reinit.requested = true;
   };
 
-  // Step 5: Reinitialize icon bar
-  TaskIconBar::InitIconBar(data.coromgr);
-
-  // Step 6: Recreate all tasks (Init 按顺序立即触发, 默认选中并展开首个任务)
+  // Step 4: Recreate all tasks (Init 按顺序立即触发), 回到原先选中的页 (未就绪的页先显示占位)
   tree = CreateAllTasks(data);
+  tree.Select(task, tab);
 }
 
 } // namespace GUI

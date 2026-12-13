@@ -1,21 +1,68 @@
 #include "shared/Config.hpp"
+#include "disk/Disk.hpp"
 #include "nlohmann/json.hpp"
-#include <cassert>
-#include <fstream>
+
+#include <type_traits>
 
 using json = nlohmann::json;
 namespace fs = std::filesystem;
 
+namespace {
+
+// settings.json 的规范形状: 存盘照它写, 读盘按它规范化
+json to_json(const Config &c) {
+  json j;
+  j["start_date"] = misc::dash(c.start_date);
+  j["archive_dir"] = c.archive_dir;
+  j["csv_market_data"] = c.csv_market_data;
+  j["csv_market_trade"] = c.csv_market_trade;
+  j["csv_market_order"] = c.csv_market_order;
+  j["sync_fundamental"] = c.sync_fundamental;
+  j["sync_bar1m"] = c.sync_bar1m;
+  j["commission"] = c.fee.commission;
+  j["stamp"] = c.fee.stamp;
+  j["transfer"] = c.fee.transfer;
+  j["cost_amt"] = amt_wan(c.cost.amt);
+  j["cost_top"] = c.cost.top;
+  return j;
+}
+
+template <class T>
+bool typed(const json &v) {
+  if constexpr (std::is_same_v<T, bool>)
+    return v.is_boolean();
+  else if constexpr (std::is_same_v<T, std::string>)
+    return v.is_string();
+  else if constexpr (std::is_integral_v<T>)
+    return v.is_number_integer();
+  else
+    return v.is_number();
+}
+
+// 字段 key: 缺 / 型不对 / ok 不过 → def
+template <class T, class Ok>
+T field(const json &j, const char *key, T def, Ok ok) {
+  const auto it = j.find(key);
+  if (it == j.end() || !typed<T>(*it))
+    return def;
+  T v = it->get<T>();
+  return ok(v) ? v : def;
+}
+template <class T>
+T field(const json &j, const char *key, T def) {
+  return field(j, key, std::move(def), [](const T &) { return true; });
+}
+
+} // namespace
+
 void Config::Initialize() {
+  filepath = disk::path(disk::SettingsFile).string();
   // Try to load existing file
   if (fs::exists(filepath)) {
     if (LoadFromFile()) {
       SyncStringBuffers();
       // Track file modification time
       last_file_time = fs::last_write_time(filepath);
-      if (log_callback) {
-        log_callback("Config loaded from: " + filepath);
-      }
       return;
     }
   }
@@ -37,18 +84,11 @@ void Config::MarkDirty() {
 }
 
 void Config::SyncStringBuffers() {
-  snprintf(start_date_buf, sizeof(start_date_buf), "%s", start_date.c_str());
-  snprintf(end_date_buf, sizeof(end_date_buf), "%s", end_date.c_str());
-  snprintf(universe_buf, sizeof(universe_buf), "%s", universe.c_str());
+  snprintf(start_date_buf, sizeof(start_date_buf), "%s", misc::dash(start_date).c_str());
   snprintf(archive_dir_buf, sizeof(archive_dir_buf), "%s", archive_dir.c_str());
-  snprintf(orders_dir_buf, sizeof(orders_dir_buf), "%s", orders_dir.c_str());
-  snprintf(feature_dir_buf, sizeof(feature_dir_buf), "%s", feature_dir.c_str());
-  snprintf(factor_dir_buf, sizeof(factor_dir_buf), "%s", factor_dir.c_str());
-  snprintf(log_dir_buf, sizeof(log_dir_buf), "%s", log_dir.c_str());
-  snprintf(config_dir_buf, sizeof(config_dir_buf), "%s", config_dir.c_str());
   snprintf(csv_market_data_buf, sizeof(csv_market_data_buf), "%s", csv_market_data.c_str());
-  snprintf(csv_tick_trade_buf, sizeof(csv_tick_trade_buf), "%s", csv_market_trade.c_str());
-  snprintf(csv_tick_order_buf, sizeof(csv_tick_order_buf), "%s", csv_market_order.c_str());
+  snprintf(csv_market_trade_buf, sizeof(csv_market_trade_buf), "%s", csv_market_trade.c_str());
+  snprintf(csv_market_order_buf, sizeof(csv_market_order_buf), "%s", csv_market_order.c_str());
 }
 
 void Config::AutoSync() {
@@ -56,11 +96,12 @@ void Config::AutoSync() {
   if (fs::exists(filepath)) {
     auto current_file_time = fs::last_write_time(filepath);
     if (current_file_time != last_file_time) {
-      last_file_time = current_file_time;
       if (log_callback) {
         log_callback("Config file changed externally, reloading...");
       }
-      LoadFromFile();
+      if (!LoadFromFile()) // 读不回已删件: 按内存里的现值重新生成
+        SaveToFile();
+      last_file_time = fs::last_write_time(filepath); // 读回时可能已按规范形状重写
       SyncStringBuffers();
       dirty = false; // Reset dirty flag since we just loaded
       return;
@@ -81,79 +122,37 @@ void Config::AutoSync() {
   }
 }
 
-std::vector<std::string> Config::UniverseCodes() const {
-  assert(universe != "all" && "universe == all 无名单文件");
-  const fs::path path = fs::path(config_dir) / "universe" / (universe + ".json");
-  std::ifstream file(path);
-  assert(file.is_open() && "universe 名单文件不存在: <config_dir>/universe/<name>.json");
-
-  json j;
-  file >> j;
-  assert(j.is_array() && !j.empty() && "universe 名单必须是非空数组 [\"600000.SH\", ...]");
-
-  std::vector<std::string> codes;
-  codes.reserve(j.size());
-  for (const auto &code : j) {
-    assert(code.is_string() && "universe 名单元素必须是字符串 \"CODE.EX\"");
-    codes.push_back(code.get<std::string>());
-  }
-  return codes;
-}
-
+// 按字段读回 (缺 / 型不对 / 值域不合 → 默认值); 与规范形状不符 (多余字段 / 换成了默认值) → 按规范形状重写
 bool Config::LoadFromFile() {
-  std::ifstream file(filepath);
-  if (!file.is_open()) {
-    return false;
-  }
+  return disk::load_config(disk::SettingsFile, [&](const std::string &text) {
+    const json j = json::parse(text);
+    const Config d{}; // 默认值
+    Config c = *this; // 读完再提交
 
-  json j;
-  file >> j;
+    c.start_date = misc::parse_ymd(field(j, "start_date", misc::dash(d.start_date), [](const std::string &s) { return misc::parse_ymd(s) != 0; }));
+    c.archive_dir = field(j, "archive_dir", d.archive_dir);
+    c.csv_market_data = field(j, "csv_market_data", d.csv_market_data);
+    c.csv_market_trade = field(j, "csv_market_trade", d.csv_market_trade);
+    c.csv_market_order = field(j, "csv_market_order", d.csv_market_order);
+    c.sync_fundamental = field(j, "sync_fundamental", d.sync_fundamental);
+    c.sync_bar1m = field(j, "sync_bar1m", d.sync_bar1m);
+    const auto rate = [](double v) { return v >= 0.0 && v < 0.01; };
+    c.fee.commission = field(j, "commission", d.fee.commission, rate);                           // 万 1 = 0.0001
+    c.fee.stamp = field(j, "stamp", d.fee.stamp, rate);                                          // 万 5 = 0.0005
+    c.fee.transfer = field(j, "transfer", d.fee.transfer, rate);                                 // 0.001% = 0.00001
+    c.cost.top = field(j, "cost_top", d.cost.top, [](double v) { return v > 0.0 && v <= 0.2; }); // 1% = 0.01
+    c.cost.amt = d.cost.amt;
+    amt_of_wan(field(j, "cost_amt", amt_wan(d.cost.amt)), c.cost.amt); // 不在 LABEL_AMTS 里 → 留默认
 
-  // Parse JSON to Config with default values as fallback
-  start_date = j.value("start_date", start_date);
-  end_date = j.value("end_date", end_date);
-  universe = j.value("universe", universe);
-  archive_dir = j.value("archive_dir", archive_dir);
-  orders_dir = j.value("orders_dir", orders_dir);
-  feature_dir = j.value("feature_dir", feature_dir);
-  factor_dir = j.value("factor_dir", factor_dir);
-  log_dir = j.value("log_dir", log_dir);
-  config_dir = j.value("config_dir", config_dir);
-  csv_market_data = j.value("csv_market_data", csv_market_data);
-  csv_market_trade = j.value("csv_market_trade", csv_market_trade);
-  csv_market_order = j.value("csv_market_order", csv_market_order);
-  network_sync = j.value("network_sync", network_sync);
-
-  return true;
+    *this = std::move(c);
+    if (const json canon = to_json(*this); canon != j)
+      disk::write(disk::SettingsFile, {}, canon.dump(2));
+    return true;
+  });
 }
 
 bool Config::SaveToFile() {
-  json j;
-
-  // Convert Config to JSON
-  j["start_date"] = start_date;
-  j["end_date"] = end_date;
-  j["universe"] = universe;
-  j["archive_dir"] = archive_dir;
-  j["orders_dir"] = orders_dir;
-  j["feature_dir"] = feature_dir;
-  j["factor_dir"] = factor_dir;
-  j["log_dir"] = log_dir;
-  j["config_dir"] = config_dir;
-  j["csv_market_data"] = csv_market_data;
-  j["csv_market_trade"] = csv_market_trade;
-  j["csv_market_order"] = csv_market_order;
-  j["network_sync"] = network_sync;
-
-  std::ofstream file(filepath);
-  if (!file.is_open()) {
-    if (log_callback) {
-      log_callback("Failed to save config file: " + filepath);
-    }
-    return false;
-  }
-
-  file << j.dump(2); // Pretty print with 2 spaces indent
+  disk::write(disk::SettingsFile, {}, to_json(*this).dump(2));
   if (log_callback) {
     log_callback("Config auto-saved to: " + filepath);
   }

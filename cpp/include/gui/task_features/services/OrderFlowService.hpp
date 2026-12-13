@@ -1,29 +1,31 @@
-// OrderFlowService — OrderFlow 的单 worker 线程编排 (对仗 DistService)
+// OrderFlowService — OrderFlow 三路请求的编排外观: Min / Sec / Pick 各一条 lane (后台线程) (gui/util/Service.hpp), 三路并行
 //
-// 线程模型 (发布协议见 shared/OrderFlow.hpp 头注释):
-//   - GUI 线程: 每帧把期望态快照 (asset / anchor date / 选中特征) 交给 Request*;
-//     变化检测与 gen 递增在 GUI 侧, 服务侧只管"照单执行最新一代" (新请求覆盖旧的)
-//   - worker 线程: 两类工作交错 —
-//       Depth 重放 (延迟敏感, 优先): decode .bin → LOB 逐笔重放 → 秒级快照 →
-//         plot/heatmap 构建 → 背槽整体发布 (pending 未 ack 时等 GUI 翻面)
-//       Universe 逐日状态 (延迟敏感): 锚点日的 L1 filter 列选读 → 全资产 PIT
-//         状态 (ST / 在市 / 行业) → 背槽整体发布 (供 GUI 资产筛选)
-//       Kline 流式 (吞吐型): 逐日选列读 (OHLC + _meta + 特征) → 抽选中资产 →
-//         追加 + 单调前缀发布; 每天之间轮询新请求, 随时被新代打断
+// 线程模型 (发布物形状见 gui/task_features/services/OrderFlow.hpp):
+//   - GUI 线程: 每帧把期望态键 (OrderFlow::MinKey / SecKey / PickKey) 交给 Request (三路同形重载);
+//     变化检测与 gen 递增在 GUI 侧 (Want), 服务侧只管"照单执行最新一代" (新请求覆盖旧的, 在跑的被打断)
+//     Request 在 GUI 线程解析读取范围 + 读计划 (与 StreamService::RequestCompute 同一个 reader::read_request, 尾部行), worker 不碰 config
+//   - 三个 worker 线程, 私有常驻读端 (库集 reader 清单没变复用 / 双缓冲 RowPlane 预读), 三路同一请求 RowReq, 三路各自构建各自的发布物:
+//       Min  流式: 分批 (与 Distribution / Transform / Correlation 同一个 Stream::run, 算本批同时预读下一批) → 追加 + 单调前缀发布;
+//         批与批之间可被新代打断; 库集变了 (与上次扫日轴时不同) 先重扫日轴
+//       Sec  重放: decode 帧 → 订单簿逐笔重放 → 秒序列 + 热力图 → overlay → 整件发布
+//       Pick 逐日状态: 锚点日承接的状态列 → 主库全资产 PIT 状态 (ST / 在市 / 行业) → 整件发布 (供 GUI 资产筛选)
+//   日轴 = 库集各库落盘日的并集 (reader::DayAxis::Union: Min = all + overlay 各库, 不受回测区间限; 每天带各库落盘位);
+//     Sec / Pick 只取锚点日 (reader::plan_day). Min 底图 = all Bar 库日 K (all 缺的日不画), overlay 各画各的
+//   读计划 = 固定列 [0, k0) (路表定, 按字段表 code 定列) + overlay [k0, n) (选中 ColRef + 路表尾挂列, 任意库任意层), 同一条读路径:
+//     尾部行 (各列按自己的层画, 行末对齐到网格行; 网格: Min = L_1min / Sec = L_sec, 细于网格的列不进 Min),
+//     资产不在列所在库 / 该库缺这天 = 无点.
 //
-// 生命周期: 进 OrderFlow tab Start (幂等); 切 tab 不停 (流式继续, 回来即全);
-//           切出 Features 任务 Destroy → Stop (join).
+// 生命周期: 进 OrderFlow tab Start (幂等, 建三个 worker); 切 tab 不停 (流式继续, 回来即全);
+//           任务析构 → Stop (析构 join). 库一变即进程内重启, 随任务按新库重建;
+//           target (发布面 + GUI 态) 随服务对象常驻, 不随 worker 重建
+// 主库 (图1 VWAP / 候选轴) 随请求: GUI 按选中列定 (无选中 = all Bar, 单库 = 该库); 主库未建 → 退回 all Bar 并丢 overlay (三路同一条)
+//   (逐笔重放按 orders 日文件, 与主库无关; 退回后无 VWAP / overlay)
 #pragma once
 
-#include <atomic>
-#include <condition_variable>
+#include "gui/task_features/services/OrderFlow.hpp" // MinKey / SecKey / PickKey
+
 #include <cstdint>
 #include <memory>
-#include <mutex>
-#include <optional>
-#include <string>
-#include <thread>
-#include <vector>
 
 struct SharedData;
 
@@ -38,59 +40,26 @@ public:
   void Start(SharedData &data);
   void Stop();
 
-  // GUI 线程: 期望态快照 (最新覆盖旧请求; gen 调用方递增自持, 与发布面配对)
-  void RequestKline(uint32_t gen, size_t asset_idx, std::vector<int> feats, bool rescan_dates);
-  void RequestDepth(uint32_t gen, std::string date, size_t asset_idx, int feat_level, std::vector<int> feats);
-  void RequestUniverse(uint32_t gen, std::string date);
+  // GUI 线程: 期望态键 (最新覆盖旧请求; gen 调用方 Want 自持, 与发布面配对). 库集未建 → 不提交 (算完库后服务重起再来)
+  //   Min:  key.feats 只收 ≥ L_1min 的列
+  //   Sec:  key.main = 主库 (VWAP 尾挂)
+  //   Pick: key.main = 主库 (候选轴)
+  void Request(const SharedData &data, uint32_t gen, const OrderFlow::MinKey &key);
+  void Request(const SharedData &data, uint32_t gen, const OrderFlow::SecKey &key);
+  void Request(const SharedData &data, uint32_t gen, const OrderFlow::PickKey &key);
 
-  bool is_running() const { return thread_.joinable(); }
+  bool is_running() const { return min_ != nullptr; }
+
+  OrderFlow target; // 三路发布面 (worker 写) + GUI 态; 先于 lane 声明 = 后于 lane 析构
 
 private:
-  struct KlineReq {
-    uint32_t gen;
-    size_t asset;
-    std::vector<int> feats; // L1 字段下标
-    bool rescan;            // 重扫日期列表 (特征重算后)
-  };
-  struct DepthReq {
-    uint32_t gen;
-    std::string date;
-    size_t asset;
-    int feat_level;         // 特征所属层 (0=L0, 1=L1)
-    std::vector<int> feats; // feat_level 层字段下标
-  };
-  struct UniverseReq {
-    uint32_t gen;
-    std::string date;
-  };
+  class MinLane;  // 逐日流式 + 前缀发布
+  class SecLane;  // 重放 + 构建 + 整件发布
+  class PickLane; // 承接日状态列 → 全资产状态 + 整件发布
 
-  struct Impl; // worker 线程私有常驻资源 (reader / decoder / LOB / 缓冲)
-
-  void worker_loop();
-  void scan_dates(std::vector<std::string> &out) const;
-  void kline_begin(const KlineReq &req);
-  bool kline_step();                           // 装一天并发布; 返回是否还有下一天
-  void depth_build(const DepthReq &req);       // 重放 + 构建 + 背槽发布
-  void universe_build(const UniverseReq &req); // 逐日 filter 列 → 全资产状态 + 背槽发布
-
-  SharedData *data_ = nullptr;
-  std::thread thread_;
-
-  std::mutex req_mutex_;
-  std::condition_variable req_cv_;
-  std::optional<KlineReq> pending_kline_;
-  std::optional<DepthReq> pending_depth_;
-  std::optional<UniverseReq> pending_universe_;
-  std::atomic<bool> stop_{false};
-
-  // ---- worker 线程私有 ----
-  std::unique_ptr<Impl> impl_;
-  KlineReq kline_cur_{};
-  size_t kline_sub_ = 0; // 选中资产的子轴下标 (kline_begin 映射一次)
-  bool kline_active_ = false;
-  size_t kline_next_day_ = 0;
-  double kline_y_min_ = 0.0, kline_y_max_ = 0.0; // OHLC 运行范围
-  std::vector<float> kline_feat_min_, kline_feat_max_;
+  std::unique_ptr<MinLane> min_;
+  std::unique_ptr<SecLane> sec_;
+  std::unique_ptr<PickLane> pick_;
 };
 
 } // namespace GUI::Features

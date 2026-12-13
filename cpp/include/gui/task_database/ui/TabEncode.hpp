@@ -1,16 +1,19 @@
-// Tab Encode - L2 Binary Database Encoding Control Panel
-// Controls CSV→Binary conversion with worker management
+// Tab Encode - L2 归档 (CSV) → output/data/orders 编码面板
+// 文件核查 ⇄ 修复 / 覆盖检查 / 编码 (worker 数可调)
 #pragma once
 
+#include "gui/Tasks.hpp"
+#include "misc/file_check.hpp"
+
 #include <cstdint>
-#include <string>
 #include <vector>
 
 // Forward declarations
 namespace GUI::Database {
-class EncodingService;
+class StateManager;
+class EncodeService;
+class FileCheckService;
 class ScanService;
-struct EncodingProgress;
 } // namespace GUI::Database
 
 struct Asset;
@@ -28,7 +31,7 @@ namespace GUI::Database {
 // 规则变化时重建.
 struct AssetTableView {
   std::vector<size_t> rows; // asset_id, 只含该维度确有缺失的
-  uint64_t generation = 0;  // 对应的 Asset::asset_stats_generation
+  uint64_t generation = 0;  // 对应的 Asset::generation
   bool built = false;
 };
 
@@ -38,16 +41,14 @@ struct AssetTableView {
 // 条, 一次扫描下来通常只命中三四条, 全列出来会让表宽得没法看 —— 所以只给
 // "这批日期里真出现过"的原因出列 (见 columns), 列集合与行一起缓存.
 struct DateTableView {
-  std::vector<std::string> rows; // 日期, 已过滤已排序
+  std::vector<size_t> rows; // 回测日历行 (Asset::backtest.days / date_gaps 下标), 已过滤已排序
 
   // 出列的判据位 (L2::Check 的移位量). 固定的处置分类列不在此列.
   std::vector<size_t> check_columns;
 
   // 固定分类列出不出, 同样看这批日期里有没有发生过
-  bool has_skipped = false;
   bool has_corrupt = false;
   bool has_invalid = false;
-  bool has_failed = false;
   bool has_no_archive = false;
   bool has_unaccounted = false;
 
@@ -57,7 +58,7 @@ struct DateTableView {
   int sort_column = 1;         // 默认按 Miss
   bool sort_ascending = false; // 缺得最多的排最前
 
-  uint64_t generation = 0; // 对应的 Asset::asset_stats_generation
+  uint64_t generation = 0; // 对应的 Asset::generation
   bool built = false;
 };
 
@@ -79,22 +80,30 @@ struct EncodeState {
   bool show_progress_fullscreen = false;
   bool skip_file_check_ack = false; // 未通过 File Check 时的"风险自负"确认
 
-  // Encode 支持增量: 归档不存在/不覆盖回测区间时也能先编已有的部分, 慢慢补.
-  // 这两个"风险自负"确认解锁对应的硬性前置条件.
+  // Encode 支持增量: 归档路径不存在时也能先编已有的部分, 慢慢补. "风险自负"确认解锁该前置条件.
   bool skip_archive_exists_ack = false;
-  bool skip_archive_range_ack = false;
 
   // Trigger for starting encoding (set by UI, consumed by TaskDatabase)
   bool trigger_start = false;
+  double start_time = 0.0; // 确认开跑时刻 (ImGui::GetTime), 全屏进度的耗时起点
+
+  // 最近一次 File Check 结论 (FileCheckService 交接件, 本页帧首收)
+  FileCheck::FileCheckResult file_check;
 };
 
 // ============================================================================
 // Render Function
 // ============================================================================
 
+// Encode 状态标签 (左栏子行 / 状态头 / Coverage Check 共用): 取消 > 编码 > 扫描 > 覆盖结论
+TaskStatus EncodeStatus(const StateManager &sm, const EncodeService &encode_service, const ScanService &scan_service);
+
+// sm: 覆盖结论 + 流水线在飞 (编码 / 扫描 / 同步); 服务: 进度面 + 请求 / 取消
 void RenderTabEncode(
-    EncodingService *encoding_service,
-    ScanService *scan_service,
+    const StateManager &sm,
+    EncodeService &encode_service,
+    FileCheckService &file_check_service,
+    const ScanService &scan_service,
     EncodeState &state,
     Asset &asset);
 

@@ -3,35 +3,27 @@
 #include "./Asset.hpp"
 #include "./AssetInfo.hpp"
 #include "./Config.hpp"
-#include "./Correlation.hpp"
-#include "./Dist.hpp"
 #include "./Feature.hpp"
-#include "./FeaturePreview.hpp"
-#include "./OrderFlow.hpp"
 #include "./TaskState.hpp"
-#include "./Transform.hpp"
-#include "features/Method/Fundamental.hpp"
-#include "gui/coro/CoroManager.hpp"
+
+#include <atomic>
+
+// 进程内重启 (主循环帧首 GUI::ReinitAllTasks): 任务 / 服务 / SharedData / 进程级缓存 (misc::Epochal) 全部按盘重建.
+//   起因 = 盘上状态变了: 配置保存 / 子池表落地 / 池表调序 / 一轮特征计算收尾 / 删库. online / append 随重建带过去, 新一代首次用掉即复位
+struct Reinit {
+  bool requested = false;
+  bool on_leave = false; // 盘上已变, 左栏换页时才重启 (池表调序: 连拖不打断, 本代内各池列表按 GUI::pool_order 画)
+  bool online = true;    // 重建后首轮基本面同步按配置联网 (false = 只本地构建)
+  bool append = true;    // 重建后数据就绪即自动续算 (false = 上一轮被取消)
+};
 
 struct SharedData {
   Config config;
-  TaskState taskstate;
+  TaskState task_state;
   Asset asset;
-  AssetInfo assetinfo;
-  fund::Pool fund_pool; // 日频 PIT 基本面数据源 (Phase 2 前 build, TS worker 只读共享)
+  AssetInfo asset_info;
   Feature feature;
-  FeaturePreview preview;
-  OrderFlow orderflow;
-  Dist dist;
-  Transform transform;
-  Correlation corr;   // 特征两两相关矩阵 (Corr tab)
-  CorrPair corr_pair; // 悬停对的 lead-lag 曲线
-  CorrLag corr_lag;   // 全矩阵 lead-lag 峭点 (Corr tab 勾选 "Lag 图" 才算)
 
-  CoroManager coromgr;
-
-  bool request_reinit = false;
-  bool high_performance_mode = false;
-  void EnableHighPerformanceMode() { high_performance_mode = true; }
-  void DisableHighPerformanceMode() { high_performance_mode = false; }
+  Reinit reinit;
+  std::atomic<bool> high_performance_mode{false}; // 编码 / 特征计算在飞 (各服务 run 首尾写), 渲染循环读以降帧率
 };

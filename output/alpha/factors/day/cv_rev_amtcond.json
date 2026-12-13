@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "均价偏离额条件",
+ "expr": "CsRank(TsMul(CsNormRank(TsLogRatio(bar.1d.close_day, bar.1d.vwap_day)), TsLinFix(TsConst(k=1), CsRank(TsMeanRoll(bar.1d.amount_day, d)), w)))",
+ "note": "收盘偏日均价按成交额定权：低额票的尾盘偏离是临时冲击、回吐更足，高额票的偏离含信息，赚尾盘回归"
+}

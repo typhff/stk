@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "收盘偏均价",
+ "expr": "CsRank(TsNeg(TsMeanRoll(TsLogRatio(bar.1d.close_day, bar.1d.vwap_day), d)))",
+ "note": "收盘高于日均价者弱、低于者强：尾盘拉抬是追涨、尾盘被砸是错杀，赚向成交重心回归"
+}

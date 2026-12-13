@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "隔夜收益",
+ "expr": "CsRank(TsNeg(TsSumRoll(TsLogRatio(bar.1d.open_day, bar.1d.pre_close), d)))",
+ "note": "隔夜跳空累积：情绪过度则回补、信息先行则延续，赚隔夜收益的定价偏差"
+}

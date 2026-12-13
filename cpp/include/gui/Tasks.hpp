@@ -1,4 +1,6 @@
 #pragma once
+#include "shared/Progress.hpp"
+
 #include <functional>
 #include <memory>
 #include <string>
@@ -15,13 +17,13 @@ namespace GUI {
 // 全局一张色表 (StatusColor), 不允许各任务自配颜色.
 // ============================================================================
 struct TaskStatus {
-  enum class Kind {
-    None,  // 无标签
-    Muted, // 灰: 空闲/未就绪/背景常态
-    Busy,  // 紫: 进行中 (同步/扫描/计算/编码)
-    Warn,  // 黄: 需要用户动作或结果不完整
-    Error, // 红: 出错
-    Ready, // 绿: 就绪/通过
+  enum class Kind { // 声明序 = 聚合档位 (后者压前者)
+    None,           // 无标签
+    Muted,          // 灰: 前置未满足 / 已取消 / 背景常态 (waiting / cancelled / live)
+    Ready,          // 绿: 产物齐全 (done / selected)
+    Warn,           // 黄: 需要用户点一下 (pending / unselected / no key / N broken)
+    Error,          // 红: 出错 (failed / sniff failed / no data / N failed)
+    Busy,           // 紫: 进行中, 动词 -ing (+ 百分比) (syncing / encoding 45% / cancelling)
   };
   Kind kind = Kind::None;
   std::string text;
@@ -29,11 +31,23 @@ struct TaskStatus {
 
 ImVec4 StatusColor(TaskStatus::Kind kind);
 
+// 后台进度 (shared/Progress.hpp) 的唯一展示口径, 全部 Service 共用:
+//   PhaseKind:      Idle / Cancelled 灰 / 忙 紫 / Done 绿
+//   ProgressStatus: 行标签 = 阶段名 (忙时有 verb 则换成 verb) + 忙且有总量时百分比; Idle 无标签. 带业务结论的 Done (broken / failed) 由调用方先判
+//   TextPhase:      tab 内一段彩色阶段名
+//   TextProgress:   同 TextPhase, 忙且有总量时接 done/total
+TaskStatus::Kind PhaseKind(Phase p);
+TaskStatus ProgressStatus(const Progress &p, const char *verb = nullptr);
+void TextPhase(Phase p);
+void TextProgress(const Progress &p);
+
 // ============================================================================
 // 任务节点: 左栏一行 (tabs 空 = 任务本身是叶子) 或一个可展开父节点 (tabs = 子叶子).
+// 子行名可按 '/' 分组 ("组/子组/叶"): 前缀相同的相邻子行收进同一折叠节点, 行上只显示叶名;
+// 组默认折起, 组内子组默认展开 (展开一层即见全部叶); 组行标签 = 组内子行聚合 (同任务行).
 //
 // 行接口三件套统一用 idx 寻址 (最大化对仗): idx == -1 任务行, idx >= 0 子行.
-//   Status(data, idx)  -> 该行状态标签 (缺省无标签)
+//   Status(data, idx)  -> 该行状态标签 (缺省无标签; 有子项任务只答子行, 任务行由 RowStatus 聚合)
 //   Enabled(data, idx) -> 该行是否可点 (缺省可点)
 //   Draw(data, idx)    -> 右栏内容 (选中行才调; 无子项任务 idx == -1)
 //
@@ -65,6 +79,12 @@ struct TaskHandle {
   std::shared_ptr<void> storage;
 };
 
+// 左栏行标签的唯一入口. 有子项任务的任务行 = 子行聚合: 档位 Busy > Error > Warn > Ready > Muted
+// 取最高档, 同档取首个子行的文字; Ready 档统一显示 done
+TaskStatus RowStatus(const SharedData &data, const TaskHandle &t, int idx);
+// 子行 [lo, hi) 的聚合标签 (任务行 = 全部子行, 组行 = 组内子行), 口径同上
+TaskStatus SpanStatus(const SharedData &data, const TaskHandle &t, int lo, int hi);
+
 // ============================================================================
 // 任务树: 左栏全部状态收敛于此 (tasks + 唯一选中态), Run_* 只持有一个 TaskTree.
 // 选中叶子 = tasks[selected] + 其 selected_tab.
@@ -83,7 +103,7 @@ TaskTree CreateAllTasks(SharedData &data);
 // Cleanup tasks
 void CleanupAllTasks(TaskTree &tree);
 
-// Reinitialize all tasks (cleanup + recreate)
+// 进程内重启: 全部任务 + SharedData + 进程级缓存按盘重建, 留在原选中页 (见 SharedData.hpp Reinit)
 void ReinitAllTasks(TaskTree &tree, SharedData &data);
 
 } // namespace GUI

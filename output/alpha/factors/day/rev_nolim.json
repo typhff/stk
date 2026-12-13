@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "剔触板反转",
+ "expr": "CsRank(TsMeanRoll(TsMask(TsLogRatio(bar.1d.close_day, bar.1d.pre_close), TsLogRatio(bar.1d.lim_up, bar.1d.high_day)), d))",
+ "note": "剔除盘中触板日的近期收益：触板日是动量、其余日是过度反应，赚非触板日的反转"
+}

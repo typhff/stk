@@ -1,51 +1,15 @@
 #pragma once
 
-#include "features/Backend/FeatureLevels.hpp" // LEVEL_COUNT / FieldInfo (稳定层, 不依赖字段表)
-#include "features/FeaturesDefine.hpp"        // FeatureDataType / EnumStr
-#include "features/Method/CS.hpp"             // CS 行 Tf / Method (GUI "CS Norm" 列)
-#include "features/Method/TS.hpp"             // TS 行 Tf / Method (GUI "TS Norm" 列)
+#include "features/FeatureMeta.hpp" // FeatureMetadata / feature_meta:: (稳定头, 不依赖字段表)
 #include <array>
+#include <cassert>
 #include <set>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
-// ============================================================================
-// Feature Metadata Structure (for UI display)
-// ============================================================================
-
-struct FeatureMetadata {
-  const char *code;          // tick_ret_z
-  uint8_t width;             // 1 (由 SRC 推出)
-  L2::ValidType valid_type;  // ALL/DATA/DEPTH (由 SRC / 节点 flush 域推出)
-  FeatureDataType data_type; // TS/CS/LB/META (由 SRC 列推出)
-  const char *cat_l1;        // Operator/TS/<dir> or Operator/CS/<dir>
-  const char *cat_l2;        // FIELDS row token (AUTO = GUI 值域自动探测; 其他 = 人工覆盖), generated into FeatureCategoryL2_ALL
-  ts::TfId ts_tf;            // 由 SRC 推出: OP(..., Tf, Method) → 时序归一化 (Tf 已落盘套用, Method 占位); 非 OP 行 None
-  ts::MethodId ts_method;
-  cs::TfId cs_tf; // 由 SRC 推出: CS(..., Tf, Method) → 截面归一化; 非 CS 行 None
-  cs::MethodId cs_method;
-  const char *formula;     // "(r-μ)/σ, W=50"
-  const char *name_en;     // "Tick Return Z-score"
-  const char *name_cn;     // "微小对数收益"
-  const char *description; // "滚动窗口标准化..."
-  uint8_t level;           // 0=L0, 1=L1
-};
-
-// ============================================================================
-// 字段表元数据的运行时入口 (定义在 src/features/FeatureMeta.cpp — 唯一依赖生成字段表
-// 的元数据 TU; 本头保持稳定, 增删改特征不重编 GUI/shared 消费者, 只重编 FeatureMeta.cpp)
-// ============================================================================
-namespace feature_meta {
-std::span<const FeatureMetadata> features(size_t level); // 该层字段表 (行序 = 列序)
-std::span<const char *const> categories_l1();            // Operator/{TS,CS}/<分类> 目录名 (排序)
-std::span<const char *const> categories_l2();            // 字段表二级分类 token (排序)
-} // namespace feature_meta
-
-// ts:: / cs:: 归一化枚举的 GUI 适配 (与 FeaturesDefine 的 to_string / *_ALL 同形, 供 TabFeature 过滤下拉 / 两列显示)
+// ts:: / cs:: 归一化枚举的 GUI 适配 (与 FeaturesDefine 的 to_string / *_ALL 同形, 供 TabTable 过滤下拉 / 两列显示)
 inline constexpr EnumStr to_string(ts::TfId t) { return {ts::TF_TOKENS[static_cast<size_t>(t)], ts::TF_NAMES[static_cast<size_t>(t)]}; }
-inline constexpr EnumStr to_string(ts::MethodId m) { return {ts::METHOD_TOKENS[static_cast<size_t>(m)], ts::METHOD_NAMES[static_cast<size_t>(m)]}; }
 inline constexpr EnumStr to_string(cs::TfId t) { return {cs::TF_TOKENS[static_cast<size_t>(t)], cs::TF_NAMES[static_cast<size_t>(t)]}; }
 inline constexpr EnumStr to_string(cs::MethodId m) { return {cs::METHOD_TOKENS[static_cast<size_t>(m)], cs::METHOD_NAMES[static_cast<size_t>(m)]}; }
 template <class E>
@@ -55,7 +19,7 @@ constexpr auto norm_enum_all() {
     a[i] = static_cast<E>(i);
   return a;
 }
-inline constexpr auto ts_MethodId_ALL = norm_enum_all<ts::MethodId>();
+inline constexpr auto ts_TfId_ALL = norm_enum_all<ts::TfId>();
 inline constexpr auto cs_MethodId_ALL = norm_enum_all<cs::MethodId>();
 
 // ============================================================================
@@ -68,36 +32,41 @@ struct Feature {
   // ==========================================================================
 
   struct Metadata {
-    std::vector<FeatureMetadata> features[LEVEL_COUNT]; // [level] (0=L0, 1=L1)
+    TierId tier = TierId::Lob;
+    std::vector<FeatureMetadata> features[LEVEL_COUNT]; // [level] (FeatureLevel; 档缺的层为空)
     std::vector<std::string> deps[LEVEL_COUNT];         // [level][i] = 该特征直接依赖的字段 code (分号分隔), 与 features 平行
-    void init_from_compile_time();                      // Copy from constexpr arrays + resolve deps
+    void init_from_compile_time(TierId t);              // 字段表拷贝 + 依赖 (feature_meta::)
 
     // 字段 code → 该层列下标; 字段表里找不到 = 字段表与消费方脱节, assert
     size_t col_of(size_t level, const char *code) const;
   };
-  Metadata metadata;
+  Metadata metadata[TIER_COUNT]; // [tier]
 
   // ==========================================================================
   // User Selection State
   // ==========================================================================
 
   struct Selection {
-    int selected_level = 1; // 0=L0, 1=L1 (GUI 只在这两层选特征, 默认 L1)
+    PoolId pool = kAllPool;      // 当前池 (特征面板与因子页共用读写; 切档保留)
+    TierId tier = TierId::Bar;   // 当前浏览的档 (TabTable 档单选)
+    int selected_level = L_1min; // 当前浏览的层 (FeatureLevel: L_sec / L_1min / L_5min .. L_60min / L_1day), 默认 L_1min
+
+    LibId lib() const { return lib_id(pool, tier); } // 当前库
 
     // Filter states
     std::set<FeatureDataType> filter_data_type;
     std::set<std::string_view> filter_cat_l1;
     std::set<std::string_view> filter_cat_l2;
-    std::set<ts::MethodId> filter_ts_method; // TS Norm 列按 Method 过滤 (Tf 只显示)
-    std::set<cs::MethodId> filter_cs_method; // CS Norm 列同
+    std::set<ts::TfId> filter_ts_tf;         // TS Tf 列按变换过滤
+    std::set<cs::MethodId> filter_cs_method; // CS Norm 列按 Method 过滤 (Tf 只显示)
 
-    // Selected features (multi-selection; primary = 首个, 供需要单选的消费方)
-    std::set<int> selected_features;
+    // 选中列 (跨库跨层多选; 选中时绑定当时的当前库, 切库 / 切层保留; 同列在不同库各选一次; primary = 首个, 供需要单选的消费方)
+    std::set<ColRef> picked;
 
-    // 单选视图: 多选的首个, 无选时 -1
-    int primary_feature_idx() const { return selected_features.empty() ? -1 : *selected_features.begin(); }
+    const ColRef *primary() const { return picked.empty() ? nullptr : &*picked.begin(); }
 
-    void clear();
+    void clear_filters();
+    void clear(); // 过滤 + 选中
   };
   Selection selection;
 
@@ -107,6 +76,18 @@ struct Feature {
 
   // Constructor: Initialize metadata from compile-time arrays
   Feature();
+
+  const Metadata &meta(TierId t) const { return metadata[static_cast<size_t>(t)]; }
+  const Metadata &meta() const { return meta(selection.tier); } // 当前档
+  const FeatureMetadata &meta(const ColRef &c) const {
+    const auto &list = meta(c.tier()).features[c.level];
+    assert(c.col < list.size());
+    return list[c.col];
+  }
+  // (库, 层, 字段 code) → 列; 字段表里找不到 = assert (Metadata::col_of)
+  ColRef ref(LibId lib, size_t level, const char *code) const {
+    return {lib, static_cast<uint8_t>(level), static_cast<uint16_t>(meta(lib_tier(lib)).col_of(level, code))};
+  }
 
   void clear();
 };

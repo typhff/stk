@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// SizeThresholds - 大小单分档阈值: 固定金额 B 轴 + 本股前 N_DAYS 日分位 q 轴, 合并升序一次分桶
+// SizeThresholds - 大小单分桶阈值: 固定金额 B 轴 + 本股前 N_DAYS 日分位 q 轴, 合并升序一次分桶
 // =============================================================================
 //   阈值 NB = NFIX + NQ 个, 输出槽序固定 (前 NFIX 固定, 后 NQ 分位); 当日生效阈值合并升序, slot(k) 记升序第 k 个的输出槽.
 //   每笔 bucket(a) = 满足 "a ≥ 阈值" 的个数 0..n(); "≥ 第 k 个阈值" ⇔ 桶 ≥ k+1, 消费方 flush 时按桶做后缀和 / 分派.
@@ -37,6 +37,10 @@ public:
         thr_q_[j] = std::exp(lq[j]);
     rebuild();
   }
+
+  // 续算点: 只有分位日环; 生效阈值 / 槽序由次日 roll 重给
+  template <class Ar>
+  void snap(Ar &ar) { dq_.snap(ar); }
 
   inline size_t bucket(float a) const {
     size_t b = 0;

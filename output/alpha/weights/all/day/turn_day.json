@@ -1,0 +1,7 @@
+{
+ "tmpl": "CsRank(TsNeg(TsMeanRoll(TsDiv(bar.1d.volume_day, bar.1d.float_shares), d)))",
+ "type": "excess",
+ "holds": {
+  "t1": {"start_date":"2024-11-18","end_date":"2026-11-17","days":485,"expr":"CsRank(TsNeg(TsMeanRoll(TsDiv(bar.1d.volume_day, bar.1d.float_shares), d=1)))"}
+ }
+}

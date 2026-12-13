@@ -1,0 +1,7 @@
+{
+ "tmpl": "CsRank(TsMeanRoll(TsMask(TsDiv(TsAbs(TsLogRatio(bar.1d.close_day, bar.1d.pre_close)), bar.1d.amount_day), bar.1d.amount_day), d))",
+ "type": "excess",
+ "holds": {
+  "t1": {"start_date":"2024-11-18","end_date":"2026-11-17","days":485,"expr":"-CsRank(TsMeanRoll(TsMask(TsDiv(TsAbs(TsLogRatio(bar.1d.close_day, bar.1d.pre_close)), bar.1d.amount_day), bar.1d.amount_day), d=9))"}
+ }
+}

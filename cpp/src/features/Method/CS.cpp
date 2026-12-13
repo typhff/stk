@@ -1,8 +1,8 @@
-// 截面方法实现 (Method/CS.hpp), qmt/cpp/src/feature/cs.cpp 逐步复刻.
+// 截面方法实现 (Method/CS.hpp).
 //   Tf:     Reciprocal / Log
 //   Method: Rank / NormRank / WinsorRank / NeutralRank / Demean / Z / WinsorZ (+ 运行期分派表 column_fn)
 //
-// 忠实性契约 (决定 qmt 因子效果能否复现, 改动前先对 qmt 源码逐行核对):
+// 口径契约 (逐值决定全部截面列, 改动即改变已落盘库的口径):
 //   median_in_place: nth_element 取上中位, 偶数长度与下中位平均
 //   winsor_mad:      k=3, mad==0 → 不动; 样本 <2 → 不动
 //   winsorize_quantile: lo_k=floor(lo·(n-1)), hi_k=ceil(hi·(n-1)), 样本 <2 → 不动
@@ -12,16 +12,17 @@
 //                    (FWL 等价 full OLS); 样本无效 → 残差 NaN; 行业 id 0 为独立组
 //   均值填充:        NaN → finite 均值; 全缺失 → 全 0
 //
-// 与 qmt 的唯一口径差: 参与集. qmt 用在市全集 (mask_offmarket), 本项目热路径
-//   上游已按 _meta 收成 dense 活跃子集 (停牌/退市自然缺席), 无需再 mask.
+// 参与集: 上游已按 ts_valid 收成 dense 活跃子集 (停牌/退市自然缺席), 无需再 mask.
 //
-// 注意: 本文件依赖 NaN 语义, 必须在 CMake PRECISE_MATH 列表里 (-fno-fast-math).
+// 注意: 本文件依赖 NaN 语义, 必须在 CMake MATH_PRECISE 列表里 (-fno-fast-math).
 #include "features/Method/CS.hpp"
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cassert>
 #include <cmath>
+#include <cstdint>
 #include <iterator>
 #include <utility>
 #include <vector>
@@ -77,12 +78,6 @@ std::vector<float> &scratch_f(std::size_t reserve_n) {
   v.reserve(reserve_n);
   return v;
 }
-std::vector<std::size_t> &scratch_idx(std::size_t reserve_n) {
-  thread_local std::vector<std::size_t> v;
-  v.clear();
-  v.reserve(reserve_n);
-  return v;
-}
 
 void winsor_mad(float *x, std::size_t n, float k) {
   std::vector<float> &tmp = scratch_f(n);
@@ -125,14 +120,18 @@ void winsorize_quantile(float *x, std::size_t n, float lo_pct, float hi_pct) {
   std::size_t m = tmp.size();
   if (m < 2)
     return;
-  std::sort(tmp.begin(), tmp.end());
   std::size_t lo_k = static_cast<std::size_t>(std::floor(lo_pct * static_cast<double>(m - 1)));
   std::size_t hi_k = static_cast<std::size_t>(std::ceil(hi_pct * static_cast<double>(m - 1)));
   if (lo_k > m - 1)
     lo_k = m - 1;
   if (hi_k > m - 1)
     hi_k = m - 1;
-  float lo = tmp[lo_k], hi = tmp[hi_k];
+  assert(lo_k <= hi_k);
+  // 两个序统计量 = 全排序后的 tmp[lo_k] / tmp[hi_k]: 第二次只在 lo_k 右侧 (均 ≥ tmp[lo_k]) 选
+  std::nth_element(tmp.begin(), tmp.begin() + static_cast<std::ptrdiff_t>(lo_k), tmp.end());
+  const float lo = tmp[lo_k];
+  std::nth_element(tmp.begin() + static_cast<std::ptrdiff_t>(lo_k), tmp.begin() + static_cast<std::ptrdiff_t>(hi_k), tmp.end());
+  const float hi = tmp[hi_k];
   for (std::size_t i = 0; i < n; ++i) {
     float &v = x[i];
     if (!std::isfinite(v))
@@ -169,29 +168,63 @@ void z(float *x, std::size_t n) {
   }
 }
 
-void pct_rank(float *x, std::size_t n) {
-  std::vector<std::size_t> &idx = scratch_idx(n);
-  for (std::size_t i = 0; i < n; ++i) {
+// 排名键 = 值键 << 32 | 下标. 值键: 有限 float 的保序无符号映射, −0 并入 +0 (与 float 比较同为并列) ⇒ 值键相等 ⇔ 值相等;
+// 键序 = (值, 下标) 序
+inline std::uint64_t rank_key(float v, std::size_t i) {
+  const std::uint32_t u = std::bit_cast<std::uint32_t>(v == 0.0f ? 0.0f : v);
+  const std::uint32_t k = (u >> 31) ? ~u : (u | 0x80000000u);
+  return (std::uint64_t{k} << 32) | i;
+}
+inline std::uint32_t rank_value(std::uint64_t key) { return static_cast<std::uint32_t>(key >> 32); }
+inline std::size_t rank_index(std::uint64_t key) { return static_cast<std::size_t>(key & 0xFFFFFFFFu); }
+
+// 有限值的排名键 (下标升序构造), 按键升序: 值键 LSD 基数排序 (每趟 8 位, 稳定 ⇒ 并列保持下标升序 = 按整键排序);
+// 直方图一遍扫出, 全落一个桶的趟 (值域窄的高位字节) 跳过
+std::vector<std::uint64_t> &sorted_rank_keys(const float *x, std::size_t n) {
+  assert(n <= 0xFFFFFFFFu && "排名键: 下标 32 位");
+  thread_local std::vector<std::uint64_t> keys, tmp;
+  keys.clear();
+  keys.reserve(n);
+  for (std::size_t i = 0; i < n; ++i)
     if (std::isfinite(x[i]))
-      idx.push_back(i);
+      keys.push_back(rank_key(x[i], i));
+  const std::size_t m = keys.size();
+  if (m == 0)
+    return keys;
+  constexpr std::size_t kPasses = 4;
+  std::array<std::array<std::uint32_t, 256>, kPasses> hist{};
+  for (const std::uint64_t key : keys)
+    for (std::size_t p = 0; p < kPasses; ++p)
+      ++hist[p][rank_value(key) >> (8 * p) & 0xFFu];
+  tmp.resize(m);
+  for (std::size_t p = 0; p < kPasses; ++p) {
+    std::array<std::uint32_t, 256> &h = hist[p];
+    if (h[rank_value(keys[0]) >> (8 * p) & 0xFFu] == m)
+      continue;
+    std::uint32_t sum = 0;
+    for (std::uint32_t &c : h)
+      sum += std::exchange(c, sum);
+    for (const std::uint64_t key : keys)
+      tmp[h[rank_value(key) >> (8 * p) & 0xFFu]++] = key;
+    keys.swap(tmp);
   }
-  if (idx.empty())
-    return;
+  return keys;
+}
 
-  std::sort(idx.begin(), idx.end(),
-            [&](std::size_t a, std::size_t b) { return x[a] < x[b]; });
-
-  std::size_t m = idx.size();
+void pct_rank(float *x, std::size_t n) {
+  // 并列组内次序不影响输出 (组内同一均秩)
+  const std::vector<std::uint64_t> &sv = sorted_rank_keys(x, n);
+  std::size_t m = sv.size();
   std::size_t i = 0;
   while (i < m) {
     std::size_t j = i + 1;
-    while (j < m && x[idx[j]] == x[idx[i]])
+    while (j < m && rank_value(sv[j]) == rank_value(sv[i]))
       ++j;
     float avg_rank = static_cast<float>(i + 1 + j) * 0.5f;
     float pct = (m > 1) ? (avg_rank - 1.0f) / static_cast<float>(m - 1)
                         : 0.5f;
     for (std::size_t k = i; k < j; ++k)
-      x[idx[k]] = pct;
+      x[rank_index(sv[k])] = pct;
     i = j;
   }
 }
@@ -300,27 +333,20 @@ void mean_fill(float *y, std::size_t n) {
 
 // 普通方法: rank → inverse normal, 缺失 → 0
 void rank_inverse_normal(float *y, std::size_t n) {
-  thread_local std::vector<std::pair<float, std::size_t>> sv;
-  sv.clear();
-  sv.reserve(n);
-  for (std::size_t i = 0; i < n; ++i) {
-    if (std::isfinite(y[i]))
-      sv.emplace_back(y[i], i);
-  }
+  const std::vector<std::uint64_t> &sv = sorted_rank_keys(y, n);
   std::fill(y, y + n, 0.0f);
   const std::size_t N = sv.size();
   if (N == 0)
     return;
-  std::sort(sv.begin(), sv.end());
   const float scale = 1.0f / (static_cast<float>(N) + 1.0f);
   for (std::size_t rank = 0; rank < N; ++rank)
-    y[sv[rank].second] = inverse_normal_cdf((static_cast<float>(rank) + 1.0f) * scale);
+    y[rank_index(sv[rank])] = inverse_normal_cdf((static_cast<float>(rank) + 1.0f) * scale);
 }
 
 } // anonymous namespace
 
 // ---- 元素预变换 ----
-// qmt ep/bp/sp/cp 口径: 非 finite 或 0 → NaN, 否则 1/x
+// ep/bp/sp/cp 口径: 非 finite 或 0 → NaN, 否则 1/x
 void Reciprocal::apply(float *y, std::size_t n) {
   for (std::size_t i = 0; i < n; ++i) {
     float v = y[i];
@@ -385,7 +411,7 @@ void NeutralRank::apply(float *y, std::size_t n, const Ctx &c) {
   mean_fill(y, n);
 }
 
-// ---- 运行期分派表: 全组合静态实例化, 与 CoreCrosssection::run_one 同一条调用链 ----
+// ---- 运行期分派表: 全组合静态实例化, 与 CoreCs::run_one 同一条调用链 ----
 namespace {
 
 template <class Tf, class Method>

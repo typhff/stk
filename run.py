@@ -1,106 +1,143 @@
 """Build & Run Pipeline (Linux)
 
 Usage:
-    Set ONE mode flag to True, then: python run.py
-
-Modes:
-    - TSAN:       Race condition detection (5-15x slower)
-    - DEBUG:      Interactive debugging (very slow)
-    - PROFILE:    CPU profiling with Tracy
-    - ASSERT:     Optimized build with assertions
-    - PRODUCTION: Maximum performance (-O3, fastest)
+    Set MODE / BUILD, then: python run.py
 """
 
 import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
-# Import mode handlers
-from py import mode_tsan, mode_debug, mode_profile, mode_assert, mode_production
+from py import build, modes
 
 # ============================================================================
 # Configuration
 # ============================================================================
 APP_NAME = "main"
 
-# Build & Run modes (set ONLY ONE to True)
-ENABLE_TSAN = False
-ENABLE_DEBUG = False
-ENABLE_PROFILE = False
-ENABLE_ASSERT = True
-ENABLE_PRODUCTION = False  # Auto-enabled if all others are False
+# Build & Run mode:
+#   MODE          优化  调试符号  断言  运行方式                     产出
+#   "tsan"        -O1   -g        开    ThreadSanitizer, 首错即停    output/run/app/tsan_report.log
+#   "debug"       -O0   -g        开    gdb 托管, 崩溃抓全线程栈     output/run/app/crash_stacks.txt
+#   "profile"     -O2   -g        开    Tracy 剖析 (自动拉起 UI)     -
+#   "assert"      -O2   -         开    直接运行                     -
+#   "production"  -O2   -         关    直接运行 (NDEBUG)            -
+MODE = "assert"
+
+BUILD = True
+FORMAT = True
+LINT = False
 
 # 因子 GPU 后端 (factor/*/Gpu.cuh, nvcc): 与上面的模式正交. ON 需要完整 CUDA Toolkit (nvcc + CCCL),
-# op_check 与 app_main (Factors→Operators 页 GPU 列) 一并链 cudart; OFF 链 stub, GPU 列显示 n/a.
+# op_check 与 app_main (Alpha→Operators 页 GPU 列) 一并链 cudart; OFF 链 stub, GPU 列显示 n/a.
 ENABLE_CUDA = True
+
+# 同步 GitHub 的通道: "" 直连 (无视环境变量里的代理), 否则为代理地址
+GIT_PROXY = ""
+# GIT_PROXY = "http://127.0.0.1:10808"
+
+REPO_ROOT = Path(__file__).resolve().parent
+PROJECT_DIR = REPO_ROOT / "cpp" / "projects" / APP_NAME
+BUILD_DIR = PROJECT_DIR / "build"
+BINARY = BUILD_DIR / "bin" / f"app_{APP_NAME}"
+
+
+def _start_fetch():
+    """Fetch upstream in background; overlaps network latency with cleanup/format."""
+    env = os.environ | {"GIT_TERMINAL_PROMPT": "0"}
+    return subprocess.Popen(
+        ["git", "-c", f"http.proxy={GIT_PROXY}", "fetch", "--quiet"], env=env
+    )
+
+
+def _git(*args):
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, check=True
+    ).stdout
+
+
+def _git_paths(*args):
+    return [p for p in _git(*args, "-z").split("\0") if p]
+
+
+def _sync_remote(fetch):
+    """Fast-forward to upstream if behind, then re-exec so run.py itself is fresh.
+    Upstream wins on collisions: untracked files in the way are deleted, conflicting local edits are discarded.
+    """
+    assert fetch.wait(timeout=15) == 0, "git fetch failed"
+    behind = _git("rev-list", "--count", "HEAD..@{u}").strip()
+    if behind == "0":
+        return
+    print(f"Pulling {behind} new commit(s)...")
+    for path in _git_paths("diff", "--name-only", "--diff-filter=A", "HEAD", "@{u}"):
+        if os.path.lexists(path):
+            print(f"  overwrite local: {path}")
+            os.remove(path)
+
+    subprocess.run(["git", "merge", "--ff-only", "--autostash", "@{u}"], check=True)
+    # autostash 回放冲突时 merge 仍返回 0: 冲突文件留着冲突标记, 整份本地改动另存进 stash
+    unmerged = _git_paths("diff", "--name-only", "--diff-filter=U")
+    if unmerged:
+        for path in unmerged:
+            print(f"  overwrite local: {path}")
+        subprocess.run(["git", "checkout", "HEAD", "--", *unmerged], check=True)
+        subprocess.run(["git", "reset", "--quiet"], check=True)
+        subprocess.run(["git", "stash", "drop", "--quiet"], check=True)
+    assert not _git_paths("diff", "--name-only", "--diff-filter=U")
+    os.execv(sys.executable, [sys.executable] + sys.argv)
+
+
+def _prune_untracked():
+    """Offer to delete files that are neither tracked nor gitignored, one by one; then drop empty untracked directories."""
+    for path in _git_paths("ls-files", "--others", "--exclude-standard"):
+        if input(f"  delete untracked {path}? [Y/n] ").strip() in ("", "y", "Y"):
+            os.remove(path)
+    for top in _git_paths("ls-files", "--others", "--exclude-standard", "--directory"):
+        if not top.endswith("/"):
+            continue
+        for path, _, _ in os.walk(top, topdown=False):
+            if not os.listdir(path):
+                print(f"  delete empty {path}")
+                os.rmdir(path)
 
 
 def _cleanup_processes():
     """Kill old processes."""
-    subprocess.run(
-        ["pkill", "-f", f"app_{APP_NAME}"], capture_output=True, check=False
-    )
+    subprocess.run(["pkill", "-f", f"app_{APP_NAME}"], capture_output=True, check=False)
     time.sleep(0.3)
 
 
-def _build(app_name, enable_tsan, enable_debug, enable_profile, enable_assert, enable_cuda):
-    """Build project via py/{app_name}.py."""
-    py_script = f"py/{app_name}.py"
-
-    if not os.path.exists(py_script):
-        print(f"ERROR: Build script not found: {py_script}")
-        sys.exit(1)
-
-    env = os.environ.copy()
-    env["TSAN_MODE"] = "ON" if enable_tsan else "OFF"
-    env["DEBUG_MODE"] = "ON" if enable_debug else "OFF"
-    env["PROFILE_MODE"] = "ON" if enable_profile else "OFF"
-    env["ASSERT_MODE"] = "ON" if enable_assert else "OFF"
-    env["FACTOR_CUDA"] = "ON" if enable_cuda else "OFF"
-
-    result = subprocess.run(["python", py_script], env=env)
-    if result.returncode != 0:
-        sys.exit(1)
-
-
-def _run(
-    binary_path, working_dir, enable_tsan, enable_debug, enable_profile, enable_assert
-):
-    """Run binary with selected mode."""
-    if not os.path.exists(binary_path):
-        print(f"ERROR: Binary not found: {binary_path}")
-        sys.exit(1)
-
-    # Dispatch to mode handler (all modes are symmetric)
-    if enable_tsan:
-        mode_tsan.run(binary_path, working_dir)
-    elif enable_debug:
-        mode_debug.run(binary_path, working_dir)
-    elif enable_profile:
-        mode_profile.run(binary_path, working_dir)
-    elif enable_assert:
-        mode_assert.run(binary_path, working_dir)
-    else:
-        mode_production.run(binary_path, working_dir)
-
-
 def main():
-    os.chdir(os.path.dirname(os.path.abspath(__file__)))
+    assert MODE in modes.MODES, MODE
+    assert BUILD or BINARY.is_file(), f"binary not found: {BINARY}"
+    os.chdir(REPO_ROOT)
+    fetch = _start_fetch()
 
     print("Cleanup...")
     _cleanup_processes()
 
-    print("Building...")
-    _build(APP_NAME, ENABLE_TSAN, ENABLE_DEBUG,
-           ENABLE_PROFILE, ENABLE_ASSERT, ENABLE_CUDA)
+    if FORMAT:
+        print("\nFormatting...")
+        subprocess.run([sys.executable, "py/app/cpp/format.py"], check=True)
 
-    print("Running...")
-    build_dir = os.path.abspath(f"cpp/projects/{APP_NAME}/build")
-    binary_path = os.path.join(build_dir, f"bin/app_{APP_NAME}")
-    _run(
-        binary_path, build_dir, ENABLE_TSAN, ENABLE_DEBUG, ENABLE_PROFILE, ENABLE_ASSERT
-    )
+    if LINT:
+        print("\nLinting...")
+        subprocess.run([sys.executable, "py/app/cpp/lint.py"], check=True)
+
+    print("\nSyncing remote...")
+    # _sync_remote(fetch)
+
+    print("\nScanning untracked...")
+    _prune_untracked()
+
+    if BUILD:
+        print("\nBuilding...")
+        build.build(PROJECT_DIR, MODE, ENABLE_CUDA)
+
+    print("\nRunning...")
+    sys.exit(modes.launch(MODE, BINARY, BUILD_DIR))
 
 
 if __name__ == "__main__":

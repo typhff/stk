@@ -1,68 +1,111 @@
 #include "gui/task_features/ui/Common.hpp"
+#include "features/Storage/FeatureLib.hpp" // lib_name / pool_def
+#include "gui/Tasks.hpp"
+#include "gui/util/PoolTip.hpp"
+#include "shared/Feature.hpp"
 #include "shared/SharedData.hpp"
 
 #include "imgui.h"
 #include "implot.h"
 
+#include <cstdio>
+#include <optional>
+#include <string>
+
 namespace GUI::Features {
+
+// ============================================================================
+// 作用域条
+// ============================================================================
+
+void RenderScope(SharedData &data) {
+  Feature &feature = data.feature;
+  Feature::Selection &sel = feature.selection;
+  ImGui::TextColored(ImVec4(0.4f, 0.8f, 1.0f, 1.0f), "1. Scope:");
+  ImGui::SameLine();
+  ImGui::TextUnformatted("Pool");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(140);
+  if (ImGui::BeginCombo("##pool", pool_def(sel.pool).name_cn.c_str())) {
+    Reorder rd("##pool_order");
+    const std::vector<PoolId> &po = pool_order();
+    for (int i = 0; i < static_cast<int>(po.size()); ++i) {
+      const PoolId p = po[i];
+      const PoolDef &d = pool_def(p);
+      const bool selected = sel.pool == p;
+      if (ImGui::Selectable((d.name_cn + "###" + d.name).c_str(), selected))
+        sel.pool = p; // 选中是 ColRef (带库), 切池保留
+      rd.item(i, p >= kPinnedPools);
+      if (ImGui::IsItemHovered())
+        pool_tip(p);
+      if (selected)
+        ImGui::SetItemDefaultFocus();
+    }
+    if (const std::optional<Move> m = rd.end())
+      move_pool(data, *m);
+    ImGui::EndCombo();
+  }
+  ImGui::SameLine();
+  ImGui::TextUnformatted("Tier");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(80);
+  if (ImGui::BeginCombo("##tier", tier_name(sel.tier))) {
+    for (const TierId t : TIER_ORDER)
+      if (ImGui::Selectable(tier_name(t), sel.tier == t) && sel.tier != t) {
+        sel.clear_filters(); // 换档 = 换字段表: 过滤作废
+        sel.tier = t;
+      }
+    ImGui::EndCombo();
+  }
+  if (!has_level(sel.tier, static_cast<size_t>(sel.selected_level)))
+    sel.selected_level = L_1min; // 档缺该层 (Bar 无 L_sec, Lob 无分钟箱层 / L_1day); 两档都有 L_1min
+
+  // 换层只换视图: 选中是 ColRef (带层), 跨层保留. 项带该层特征数
+  ImGui::SameLine();
+  ImGui::TextUnformatted("Level");
+  ImGui::SameLine();
+  ImGui::SetNextItemWidth(140);
+  const auto level_label = [&](size_t lvl) {
+    char label[48];
+    std::snprintf(label, sizeof(label), "%s (%zu)", level_name(lvl), feature.meta().features[lvl].size());
+    return std::string(label);
+  };
+  if (ImGui::BeginCombo("##level", level_label(static_cast<size_t>(sel.selected_level)).c_str())) {
+    for (size_t lvl = 0; lvl < LEVEL_COUNT; ++lvl) {
+      if (!has_level(sel.tier, lvl))
+        continue;
+      if (ImGui::Selectable(level_label(lvl).c_str(), sel.selected_level == static_cast<int>(lvl)))
+        sel.selected_level = static_cast<int>(lvl);
+    }
+    ImGui::EndCombo();
+  }
+  ImGui::Separator();
+}
 
 // ============================================================================
 // 状态面
 // ============================================================================
 
-const char *StatusText(analysis::Status s) {
-  switch (s) {
-  case analysis::Status::Idle:
-    return "Idle";
-  case analysis::Status::Building:
-    return "Building...";
-  case analysis::Status::Done:
-    return "Done";
-  case analysis::Status::Cancelled:
-    return "Cancelled";
-  }
-  return "?";
-}
-
-ImVec4 StatusColor(analysis::Status s) {
-  switch (s) {
-  case analysis::Status::Idle:
-    return ImVec4(0.5f, 0.5f, 0.5f, 1.0f); // 灰
-  case analysis::Status::Building:
-    return ImVec4(0.2f, 0.7f, 1.0f, 1.0f); // 蓝
-  case analysis::Status::Done:
-    return ImVec4(0.2f, 0.8f, 0.4f, 1.0f); // 绿
-  case analysis::Status::Cancelled:
-    return ImVec4(0.9f, 0.6f, 0.2f, 1.0f); // 橙
-  }
-  return ImVec4(1.0f, 1.0f, 1.0f, 1.0f);
-}
-
-int RenderStreamControl(const analysis::StreamState &st, const SharedData &data, const char *unit) {
-  const auto status = st.status.load(std::memory_order_acquire);
-  const auto &sel = data.feature.selection;
-  const bool is_l1 = sel.selected_level == static_cast<int>(analysis::kLevel);
+int RenderStreamControl(const Progress &st, bool can_compute, const char *unit) {
   int action = 0;
-
-  ImGui::BeginDisabled(status == analysis::Status::Building || sel.primary_feature_idx() < 0 || !is_l1);
-  if (ImGui::Button("Compute"))
+  ImGui::BeginDisabled(st.busy() || !can_compute);
+  if (ImGui::Button("Recompute"))
     action = 1;
   ImGui::EndDisabled();
-  if (!is_l1) {
-    ImGui::SameLine();
-    ImGui::TextDisabled("(仅 L1)");
-  }
   ImGui::SameLine();
   if (ImGui::Button("Cancel"))
     action = -1;
-
   ImGui::SameLine();
   ImGui::Text("Status: ");
   ImGui::SameLine(0, 0);
-  ImGui::TextColored(StatusColor(status), "%s", StatusText(status));
+  TextPhase(st.phase.load(std::memory_order_acquire));
   ImGui::SameLine(0, 0);
   ImGui::Text(" (%s %zu/%zu)", unit, st.done.load(std::memory_order_relaxed), st.total.load(std::memory_order_relaxed));
   return action;
+}
+
+std::string ColLabel(const SharedData &data, const ColRef &c) {
+  return std::string(data.feature.meta(c).code) + "  (" + lib_name(c.lib) + " " + level_name(c.level) + ")";
 }
 
 // ============================================================================
@@ -100,7 +143,8 @@ void RenderIntegrity(const analysis::Integrity &it) {
     ImGui::Text(")");
     ImGui::SameLine();
   };
-  const float zero_pct = it.zero_pct(), nan_pct = it.nan_pct(), inf_pct = it.inf_pct();
+  const float invalid_pct = it.invalid_pct(), zero_pct = it.zero_pct(), nan_pct = it.nan_pct(), inf_pct = it.inf_pct();
+  item("Invalid", it.n_invalid(), GetNanInfPctColor(invalid_pct), invalid_pct);
   item("Zero", it.n_zero, GetZeroPctColor(zero_pct), zero_pct);
   item("NaN", it.n_nan, GetNanInfPctColor(nan_pct), nan_pct);
   item("+Inf", it.n_pos_inf, GetNanInfPctColor(inf_pct), inf_pct);

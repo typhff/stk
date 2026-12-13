@@ -5,7 +5,7 @@
 #include "gui/Config.hpp"
 #include "gui/Gui.hpp"
 #include "gui/Tasks.hpp"
-#include "gui/task_icon_bar/TaskIconBar.hpp"
+#include "gui/icon_bar/IconBar.hpp"
 #include "imgui.h"
 #include "imgui_impl_glfw.h"
 #include "imgui_impl_opengl3.h"
@@ -14,7 +14,6 @@
 #include <GLFW/glfw3.h>
 #include <chrono>
 #include <cstdio>
-#include <fstream>
 #include <iostream>
 #include <thread>
 
@@ -31,26 +30,15 @@ int RunGUI() {
 
   // Setup config reinit callback
   data.config.reinit_callback = [&data]() {
-    data.request_reinit = true;
+    data.reinit.requested = true;
   };
 
   // Create GUI tasks (Init 在其中按顺序立即触发, 后台检查无需等待手动打开页面;
   // 选中态在 TaskTree 内, 默认选中并展开首个任务)
   auto tree = GUI::CreateAllTasks(data);
 
-  // Print startup banner
-  std::cout << "=== Launching GUI ===\n"
-            << "平台窗口库 : Linux(Wayland/X11), macOS(Cocoa), Windows(Win32)\n"
-            << "跨平台窗口管理库 : GLFW (Graphics Library Framework)\n"
-            << "GPU 渲染库 : OpenGL\n"
-            << "UI库(即时模式) : ImGui\n"
-            << "绘图库 : ImPlot\n";
-  char init_msg[256];
-  snprintf(init_msg, sizeof(init_msg), "GUI initialized (OpenGL backend, %.0f FPS)", TARGET_FPS);
-  std::cout << init_msg << std::endl;
-
   // Initialize icon bar with network monitoring
-  TaskIconBar::InitIconBar(data.coromgr);
+  IconBar::Init();
 
   // Setup error callback
   glfwSetErrorCallback(glfw_error_callback);
@@ -121,30 +109,7 @@ int RunGUI() {
   ImGuiIO &io = ImGui::GetIO();
   io.DisplaySize = ImVec2((float)fb_width, (float)fb_height);
   io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
-  io.Fonts->Clear();
-
-  // Font configuration with RasterizerDensity for crisp rendering
-  const char *font_path = "fonts/MapleMonoNormal-NF-CN-Regular.ttf";
-  float base_font_size = 16.0f;
-  float font_size = base_font_size * dpi_scale;
-
-  assert(std::ifstream(font_path).good() && "Font file not found!");
-
-  // Log font configuration
-  char config_msg[256];
-  snprintf(config_msg, sizeof(config_msg), "Font: %.1fpx (base: %.1f, DPI: %.2f, physical pixels)",
-           font_size, base_font_size, dpi_scale);
-  std::cout << config_msg << std::endl;
-
-  // Load font with RasterizerDensity
-  ImFontConfig config;
-  config.MergeMode = false;
-  config.PixelSnapH = false; // Better for CJK
-  config.OversampleH = 1;
-  config.OversampleV = 1;
-  config.RasterizerDensity = dpi_scale; // Key: high-res font rendering
-
-  io.Fonts->AddFontFromFileTTF(font_path, font_size, &config, io.Fonts->GetGlyphRangesChineseSimplifiedCommon());
+  LoadFonts(dpi_scale);
 
   // Setup backend
   ImGui_ImplGlfw_InitForOpenGL(window, true);
@@ -155,9 +120,9 @@ int RunGUI() {
     double frame_start = 0.0;
     const double frame_time = data.high_performance_mode ? COMPUTE_FRAME_TIME : FRAME_TIME;
 
-    // Check for reinit request (triggered by config save)
-    if (data.request_reinit) {
-      std::cout << "=== Reinitializing GUI (config changed) ===" << std::endl;
+    // 进程内重启 (配置 / 池表 / 特征库变了)
+    if (data.reinit.requested) {
+      std::cout << "=== Reinitializing GUI ===" << std::endl;
 
       // Cleanup and recreate all tasks and state
       GUI::ReinitAllTasks(tree, data);
@@ -171,9 +136,6 @@ int RunGUI() {
       frame_start = glfwGetTime();
       glfwPollEvents();
     }
-
-    // Poll coroutines
-    data.coromgr.Poll();
 
     // Start frame
     ImGui_ImplOpenGL3_NewFrame();
@@ -212,7 +174,7 @@ int RunGUI() {
   }
 
   // Cleanup
-  TaskIconBar::CleanupIconBar();
+  IconBar::Cleanup();
   ImGui_ImplOpenGL3_Shutdown();
   ImGui_ImplGlfw_Shutdown();
   ImPlot::DestroyContext();

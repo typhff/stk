@@ -1,0 +1,6 @@
+{
+ "type": "excess",
+ "name_cn": "日量价相关",
+ "expr": "CsRank(TsNeg(TsCorrRoll(bar.1d.close_day, bar.1d.volume_day, d)))",
+ "note": "日收盘价与量同向者弱、背离者强：放量拉升是追涨，赚追涨回吐"
+}
